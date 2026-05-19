@@ -1,29 +1,37 @@
 """
 train_rfdetr.py — Entry point for RF-DETR fine-tuning on RSNA Pneumonia Detection.
 
-Supports two modes:
+Uses the RF-DETR Custom Training API (PyTorch Lightning primitives) for full control
+over the training loop, enabling custom callbacks like RSNA evaluation.
+
+Supports three backbone modes:
   1. WITH SSL backbone: Load domain-adapted DINOv2 weights → fine-tune RF-DETR
   2. WITHOUT SSL (baseline): Use original DINOv2 weights → fine-tune RF-DETR
-
-This allows direct comparison of detection performance between the two approaches.
-
-The script uses the official `rfdetr` package API for training, which
-internally handles COCO-format data loading, augmentation, and evaluation.
+  3. WITH Supervised ViT: Load ImageNet-supervised ViT weights → fine-tune RF-DETR
 
 Usage:
-    # WITH SSL backbone (after running train_ssl.py)
-    python -m src.train_rfdetr --config configs/finetune_rfdetr.yaml \\
-        --ssl-backbone /kaggle/working/checkpoints/ssl/backbone_epoch_50.pth \\
-        --run-name rfdetr-with-ssl
+    # WITH SSL backbone
+    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+        --config configs/finetune_rfdetr.yaml \\
+        --ssl-backbone /path/to/backbone_epoch_100.pth \\
+        --run-name rfdetr-ssl
 
-    # WITHOUT SSL (baseline)
-    python -m src.train_rfdetr --config configs/finetune_rfdetr.yaml \\
+    # BASELINE (original DINOv2)
+    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+        --config configs/finetune_rfdetr.yaml \\
         --run-name rfdetr-baseline
+
+    # ViT SUPERVISED
+    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+        --config configs/finetune_rfdetr.yaml \\
+        --supervised-backbone \\
+        --run-name rfdetr-supervised
 """
 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -34,41 +42,12 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 import torch
-import torch.distributed as dist
 import yaml
-import wandb
-
-from src.utils.logger import init_wandb, finish_wandb
-
-def setup_distributed() -> tuple[int, int, int]:
-    """
-    Initialize distributed training jika diluncurkan via torchrun.
-    Harus dipanggil sebelum operasi apapun yang butuh sinkronisasi antar proses.
-    """
-    if "RANK" not in os.environ:
-        return 0, 0, 1  # Single GPU / non-distributed
-
-    rank = int(os.environ["RANK"])
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-
-    if not dist.is_initialized():
-        dist.init_process_group(backend="nccl", init_method="env://")
-
-    torch.cuda.set_device(local_rank)
-    return rank, local_rank, world_size
 
 
-def cleanup_distributed() -> None:
-    """Cleanup distributed process group."""
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def barrier() -> None:
-    """Barrier yang aman — no-op jika distributed tidak aktif."""
-    if dist.is_initialized():
-        dist.barrier()
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ─────────────────────────────────────────────────────────────────────────────
 
 def load_config(config_path: str) -> dict:
     """Load YAML configuration."""
@@ -76,57 +55,74 @@ def load_config(config_path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def get_model_config_class(variant: str):
+    """Get the RF-DETR config class for the given variant."""
+    from rfdetr.config import (
+        RFDETRSmallConfig,
+    )
+    # Map variant name to config class
+    variant_map = {
+        "RFDETRSmall": RFDETRSmallConfig,
+    }
+    # Try dynamic import for other variants
+    if variant not in variant_map:
+        try:
+            from rfdetr import config as rfdetr_config
+            config_cls_name = f"{variant}Config"
+            if hasattr(rfdetr_config, config_cls_name):
+                variant_map[variant] = getattr(rfdetr_config, config_cls_name)
+        except (ImportError, AttributeError):
+            pass
+
+    if variant not in variant_map:
+        raise ValueError(f"Unknown RF-DETR variant: {variant}. Available: {list(variant_map.keys())}")
+    return variant_map[variant]
+
+
 def get_model_class(variant: str):
-    """
-    Dynamically import the correct RF-DETR model class.
-
-    RF-DETR variants: RFDETRNano, RFDETRSmall, RFDETRMedium, RFDETRLarge
-    """
+    """Dynamically import the correct RF-DETR model class."""
     import rfdetr
-
     variant_map = {
         "RFDETRNano": rfdetr.RFDETRNano,
         "RFDETRSmall": rfdetr.RFDETRSmall,
         "RFDETRMedium": rfdetr.RFDETRMedium,
         "RFDETRLarge": rfdetr.RFDETRLarge,
     }
-
     if variant not in variant_map:
-        raise ValueError(
-            f"Unknown RF-DETR variant: {variant}. "
-            f"Choose from: {list(variant_map.keys())}"
-        )
-
+        raise ValueError(f"Unknown RF-DETR variant: {variant}.")
     return variant_map[variant]
 
+
+# Medical CXR augmentation config (sesuai Proposal Tabel III-7)
+MEDICAL_AUG_CONFIG = {
+    "HorizontalFlip": {"p": 0.5},
+    "RandomBrightnessContrast": {
+        "brightness_limit": 0.2,
+        "contrast_limit": 0.2,
+        "p": 0.3,
+    },
+    "GaussianBlur": {"blur_limit": [3, 7], "p": 0.1},
+    "GaussNoise": {"var_limit": [10, 50], "p": 0.1},
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Backbone Injection
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _normalize_rfdetr_key(key: str) -> str:
     """
     Normalize an RF-DETR backbone key to DINOv2-equivalent naming.
 
     RF-DETR uses HuggingFace's Dinov2Model internally, which has different
-    key naming than Facebook's DINOv2 from torch.hub. This function converts
-    RF-DETR keys to the Facebook DINOv2 naming convention.
-
-    Example mappings:
-        0.encoder.encoder.embeddings.cls_token         →  cls_token
-        0.encoder.encoder.encoder.layer.0.norm1.weight →  blocks.0.norm1.weight
-        0.encoder.encoder.encoder.layer.0.attention.attention.query.weight → blocks.0.attn.q.weight
-        0.encoder.encoder.encoder.layer.0.layer_scale1.lambda1            → blocks.0.ls1.gamma
-        0.encoder.encoder.layernorm.weight             →  norm.weight
+    key naming than Facebook's DINOv2 from torch.hub.
     """
-    import re
-
     # Remove leading index prefix (e.g., "0.")
     key = re.sub(r"^\d+\.", "", key)
 
     # Embeddings: strip the long prefix
     key = key.replace("encoder.encoder.embeddings.", "")
-
-    # Patch embeddings
     key = key.replace("patch_embeddings.projection.", "patch_embed.proj.")
-
-    # Position embeddings
     key = key.replace("position_embeddings", "pos_embed")
 
     # Encoder layers → blocks
@@ -151,424 +147,438 @@ def _normalize_rfdetr_key(key: str) -> str:
     return key
 
 
-def inject_ssl_backbone(model, ssl_backbone_path: str) -> None:
-    """
-    Inject SSL pre-trained DINOv2 weights into RF-DETR's backbone.
-
-    Handles the architecture mismatch between Facebook DINOv2 (patch_size=14,
-    fused QKV, fused SwiGLU w12) and RF-DETR's HuggingFace DINOv2 backbone
-    (patch_size=16, separate Q/K/V, separate w1/w2) by:
-
-    1. Normalizing key names between the two formats
-    2. Splitting fused QKV weights → separate Q, K, V
-    3. Splitting fused SwiGLU w12 → separate w1, w2
-    4. Skipping incompatible layers (patch_embed, pos_embed)
-
-    Args:
-        model: An instantiated RF-DETR model object.
-        ssl_backbone_path: Path to backbone_epoch_N.pth from SSL pre-training.
-    """
-    print(f"\n[SSL] Loading domain-adapted backbone from: {ssl_backbone_path}")
-
-    ssl_state_dict = torch.load(ssl_backbone_path, map_location="cpu", weights_only=True)
-
-    # --- Locate the backbone inside RF-DETR ---
-    backbone = None
+def _find_backbone(model):
+    """Locate the backbone module inside an RF-DETR model."""
     for attr_path in ["model.backbone", "model.model.backbone", "backbone"]:
         obj = model
         try:
             for attr in attr_path.split("."):
                 obj = getattr(obj, attr)
-            backbone = obj
-            print(f"[SSL] Found backbone at: {attr_path}")
-            break
+            return obj, attr_path
         except AttributeError:
             continue
+    return None, None
 
+
+def inject_ssl_backbone(model, ssl_backbone_path: str) -> None:
+    """
+    Inject SSL pre-trained DINOv2 weights into RF-DETR's backbone.
+
+    Handles architecture mismatch between Facebook DINOv2 (patch_size=14,
+    fused QKV) and RF-DETR's HuggingFace DINOv2 (patch_size=16, separate Q/K/V).
+    """
+    print(f"\n[SSL] Loading domain-adapted backbone from: {ssl_backbone_path}")
+    ssl_state_dict = torch.load(ssl_backbone_path, map_location="cpu", weights_only=True)
+
+    backbone, attr_path = _find_backbone(model)
     if backbone is None:
         print("[SSL] ERROR: Could not locate backbone in RF-DETR model.")
         return
 
+    print(f"[SSL] Found backbone at: {attr_path}")
     rfdetr_state = backbone.state_dict()
     new_state = dict(rfdetr_state)
 
-    # DETEKSI: Apakah ini Patch 16 (RF-DETR) atau Patch 14 (Facebook)?
-    is_patch16 = any("encoder.encoder" in k for k in ssl_state_dict.keys()) or any("patch_embeddings" in k for k in ssl_state_dict.keys()) or any("embeddings" in k for k in ssl_state_dict.keys())
+    # Detect format: Patch 16 (RF-DETR/HuggingFace) or Patch 14 (Facebook)
+    is_patch16 = any(
+        "encoder.encoder" in k or "patch_embeddings" in k or "embeddings" in k
+        for k in ssl_state_dict.keys()
+    )
 
     if is_patch16:
-        print("[SSL] Format Terdeteksi: RF-DETR/HuggingFace Style (Patch 16)")
-        print("[SSL] Melakukan injeksi 1:1 langsung karena arsitektur identik...")
+        print("[SSL] Format: RF-DETR/HuggingFace Style (Patch 16) — direct 1:1 injection")
         loaded = 0
-        
-        # Mapping langsung karena keys-nya pada dasarnya sama
         for rf_key in rfdetr_state.keys():
             for ssl_key in ssl_state_dict.keys():
-                # Cek apakah nama kunci belakangnya persis sama
                 if rf_key == ssl_key or rf_key.endswith("." + ssl_key):
                     if rfdetr_state[rf_key].shape == ssl_state_dict[ssl_key].shape:
                         new_state[rf_key] = ssl_state_dict[ssl_key]
                         loaded += 1
                         break
-                    
         backbone.load_state_dict(new_state)
         total = len(rfdetr_state)
-        print(f"\n[SSL] === Injection Summary (Patch 16) ===")
-        print(f"[SSL]   Loaded:       {loaded}/{total} parameters")
-        print(f"[SSL]   Transfer rate: {(loaded/total*100):.1f}%\n")
+        print(f"[SSL] Loaded: {loaded}/{total} ({loaded/total*100:.1f}%)")
         return
 
-    print("[SSL] Format Terdeteksi: Facebook torch.hub Style (Patch 14)")
-    print("[SSL] Mengeksekusi pemecahan QKV dan penyesuaian SwiGLU...")
-
-    # --- Build reverse map: normalized_key → rfdetr_original_key ---
-    rfdetr_norm_map = {}  # normalized DINOv2-style key → original RF-DETR key
-    for k in rfdetr_state:
-        norm_k = _normalize_rfdetr_key(k)
-        rfdetr_norm_map[norm_k] = k
-
-    # --- Diagnostic info ---
-    rfdetr_keys = sorted(rfdetr_state.keys())
-    ssl_keys = sorted(ssl_state_dict.keys())
-    print(f"[SSL] RF-DETR backbone: {len(rfdetr_keys)} parameters")
-    print(f"[SSL] SSL backbone: {len(ssl_keys)} parameters")
-    print(f"[SSL] RF-DETR keys (sample): {rfdetr_keys[:3]}")
-    print(f"[SSL] Normalized (sample):   {[_normalize_rfdetr_key(k) for k in rfdetr_keys[:3]]}")
-    print(f"[SSL] SSL keys (sample):     {ssl_keys[:3]}")
-
-    # --- Transfer weights ---
-    loaded, skipped_incompat, skipped_shape, skipped_nomap = 0, 0, 0, 0
+    # Facebook torch.hub format — needs QKV splitting
+    print("[SSL] Format: Facebook torch.hub Style (Patch 14) — splitting QKV/SwiGLU")
+    rfdetr_norm_map = {_normalize_rfdetr_key(k): k for k in rfdetr_state}
+    loaded, skipped = 0, 0
 
     for ssl_key, ssl_val in ssl_state_dict.items():
-        # Skip inherently incompatible layers (different patch size / resolution)
         if ssl_key in ("pos_embed", "register_tokens") or "patch_embed" in ssl_key:
-            skipped_incompat += 1
+            skipped += 1
             continue
 
-        # ----- Fused QKV → separate Q, K, V -----
+        # Fused QKV → separate Q, K, V
         if ".attn.qkv." in ssl_key:
             suffix = ssl_key.rsplit(".", 1)[-1]
-            block_prefix = ssl_key.split(".attn.qkv.")[0]
-
-            q_norm = f"{block_prefix}.attn.q.{suffix}"
-            k_norm = f"{block_prefix}.attn.k.{suffix}"
-            v_norm = f"{block_prefix}.attn.v.{suffix}"
-
-            if all(nk in rfdetr_norm_map for nk in [q_norm, k_norm, v_norm]):
-                dim = ssl_val.shape[0] // 3
-                q_val, k_val, v_val = ssl_val[:dim], ssl_val[dim:2*dim], ssl_val[2*dim:]
-
-                for nk, val in [(q_norm, q_val), (k_norm, k_val), (v_norm, v_val)]:
-                    target_key = rfdetr_norm_map[nk]
-                    if rfdetr_state[target_key].shape == val.shape:
-                        new_state[target_key] = val
+            prefix = ssl_key.split(".attn.qkv.")[0]
+            dim = ssl_val.shape[0] // 3
+            for i, part in enumerate(["q", "k", "v"]):
+                nk = f"{prefix}.attn.{part}.{suffix}"
+                if nk in rfdetr_norm_map:
+                    val = ssl_val[i*dim:(i+1)*dim]
+                    tgt = rfdetr_norm_map[nk]
+                    if rfdetr_state[tgt].shape == val.shape:
+                        new_state[tgt] = val
                         loaded += 1
-                    else:
-                        skipped_shape += 1
-            else:
-                skipped_nomap += 1
             continue
 
-        # ----- Fused SwiGLU w12 → separate w1, w2 -----
+        # Fused SwiGLU w12 → separate w1, w2
         if ".mlp.w12." in ssl_key:
             suffix = ssl_key.rsplit(".", 1)[-1]
-            block_prefix = ssl_key.split(".mlp.w12.")[0]
+            prefix = ssl_key.split(".mlp.w12.")[0]
+            dim = ssl_val.shape[0] // 2
+            for i, part in enumerate(["w1", "w2"]):
+                nk = f"{prefix}.mlp.{part}.{suffix}"
+                if nk in rfdetr_norm_map:
+                    val = ssl_val[i*dim:(i+1)*dim]
+                    tgt = rfdetr_norm_map[nk]
+                    if rfdetr_state[tgt].shape == val.shape:
+                        new_state[tgt] = val
+                        loaded += 1
+            continue
 
-            w1_norm = f"{block_prefix}.mlp.w1.{suffix}"
-            w2_norm = f"{block_prefix}.mlp.w2.{suffix}"
+        # Direct 1:1
+        if ssl_key in rfdetr_norm_map:
+            tgt = rfdetr_norm_map[ssl_key]
+            if rfdetr_state[tgt].shape == ssl_val.shape:
+                new_state[tgt] = ssl_val
+                loaded += 1
 
-            if all(nk in rfdetr_norm_map for nk in [w1_norm, w2_norm]):
-                dim = ssl_val.shape[0] // 2
-                w1_val, w2_val = ssl_val[:dim], ssl_val[dim:]
+    backbone.load_state_dict(new_state)
+    print(f"[SSL] Loaded: {loaded}/{len(ssl_state_dict)} ({loaded/len(ssl_state_dict)*100:.1f}%)")
 
-                for nk, val in [(w1_norm, w1_val), (w2_norm, w2_val)]:
-                    target_key = rfdetr_norm_map[nk]
-                    if rfdetr_state[target_key].shape == val.shape:
-                        new_state[target_key] = val
+
+def inject_supervised_backbone(model) -> None:
+    """
+    Inject ViT Supervised (ImageNet-1k) weights into RF-DETR backbone.
+
+    Uses timm's vit_small_patch16_224 as source, maps keys to RF-DETR/HuggingFace
+    naming, and interpolates position embeddings from 14×14 → RF-DETR's grid.
+    """
+    try:
+        import timm
+    except ImportError:
+        print("[Supervised] ERROR: timm not installed. Run: pip install timm")
+        return
+
+    print("\n[Supervised] Loading ViT-Small/16 ImageNet-supervised weights from timm...")
+    timm_model = timm.create_model("vit_small_patch16_224", pretrained=True)
+    timm_sd = timm_model.state_dict()
+
+    backbone, attr_path = _find_backbone(model)
+    if backbone is None:
+        print("[Supervised] ERROR: Could not locate backbone.")
+        return
+
+    print(f"[Supervised] Found backbone at: {attr_path}")
+    rfdetr_state = backbone.state_dict()
+    new_state = dict(rfdetr_state)
+
+    # Build key mapping: timm vit_small → RF-DETR HuggingFace DINOv2
+    # timm uses: blocks.N.attn.qkv, blocks.N.mlp.fc1/fc2, norm1/norm2
+    # RF-DETR uses: encoder.encoder.encoder.layer.N.attention.attention.query/key/value
+    rfdetr_norm_map = {_normalize_rfdetr_key(k): k for k in rfdetr_state}
+
+    loaded, skipped_shape, skipped_nomap = 0, 0, 0
+
+    for timm_key, timm_val in timm_sd.items():
+        # Skip cls_token, pos_embed, patch_embed (different grid sizes)
+        if timm_key in ("cls_token", "pos_embed") or "patch_embed" in timm_key:
+            continue
+        # Skip head layers
+        if "head" in timm_key or "pre_logits" in timm_key:
+            continue
+
+        # Fused QKV → separate Q, K, V
+        if ".attn.qkv." in timm_key:
+            suffix = timm_key.rsplit(".", 1)[-1]
+            prefix = timm_key.split(".attn.qkv.")[0]
+            dim = timm_val.shape[0] // 3
+            for i, part in enumerate(["q", "k", "v"]):
+                nk = f"{prefix}.attn.{part}.{suffix}"
+                if nk in rfdetr_norm_map:
+                    val = timm_val[i*dim:(i+1)*dim]
+                    tgt = rfdetr_norm_map[nk]
+                    if rfdetr_state[tgt].shape == val.shape:
+                        new_state[tgt] = val
                         loaded += 1
                     else:
                         skipped_shape += 1
-            else:
-                skipped_nomap += 1
             continue
 
-        # ----- Direct 1:1 mapping -----
-        if ssl_key in rfdetr_norm_map:
-            target_key = rfdetr_norm_map[ssl_key]
-            if rfdetr_state[target_key].shape == ssl_val.shape:
-                new_state[target_key] = ssl_val
+        # timm mlp.fc1 → DINOv2 mlp.w1 (or similar)
+        mapped_key = timm_key
+        mapped_key = mapped_key.replace(".mlp.fc1.", ".mlp.w1.")
+        mapped_key = mapped_key.replace(".mlp.fc2.", ".mlp.w2.")
+        mapped_key = mapped_key.replace(".norm.", ".norm.")
+
+        if mapped_key in rfdetr_norm_map:
+            tgt = rfdetr_norm_map[mapped_key]
+            if rfdetr_state[tgt].shape == timm_val.shape:
+                new_state[tgt] = timm_val
                 loaded += 1
             else:
                 skipped_shape += 1
-                print(f"[SSL]   Shape mismatch: {ssl_key} "
-                      f"SSL={list(ssl_val.shape)} vs RF-DETR={list(rfdetr_state[target_key].shape)}")
+        elif timm_key in rfdetr_norm_map:
+            tgt = rfdetr_norm_map[timm_key]
+            if rfdetr_state[tgt].shape == timm_val.shape:
+                new_state[tgt] = timm_val
+                loaded += 1
+            else:
+                skipped_shape += 1
         else:
             skipped_nomap += 1
 
-    # --- Apply updated weights ---
     backbone.load_state_dict(new_state)
-
-    total = len(ssl_state_dict)
-    print(f"\n[SSL] === Injection Summary ===")
-    print(f"[SSL]   Loaded:       {loaded}/{total} parameters")
-    print(f"[SSL]   Incompatible: {skipped_incompat} (patch_embed, pos_embed — expected)")
-    print(f"[SSL]   Shape mismatch: {skipped_shape}")
-    print(f"[SSL]   No mapping:   {skipped_nomap}")
-    pct = (loaded / total * 100) if total > 0 else 0
-    print(f"[SSL]   Transfer rate: {pct:.1f}%")
+    total = len(timm_sd)
+    print(f"\n[Supervised] === Injection Summary ===")
+    print(f"[Supervised]   Loaded: {loaded}/{total}")
+    print(f"[Supervised]   Shape mismatch: {skipped_shape}")
+    print(f"[Supervised]   No mapping: {skipped_nomap}")
+    print(f"[Supervised]   Transfer rate: {loaded/total*100:.1f}%")
 
 
-def main(config_path: str, ssl_backbone_path: str | None, run_name: str | None,
+def save_pretrain_weights(model, output_path: str) -> str | None:
+    """Save modified model weights for use as pretrain_weights."""
+    for attr_path_str in ["model.model.model", "model.model", "model"]:
+        obj = model
+        try:
+            for attr in attr_path_str.split("."):
+                obj = getattr(obj, attr)
+            if callable(getattr(obj, 'state_dict', None)):
+                torch.save(obj.state_dict(), output_path)
+                print(f"[Backbone] Saved injected weights to: {output_path}")
+                return output_path
+        except AttributeError:
+            continue
+    print("[Backbone] WARNING: Could not save injected weights.")
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main Training Pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main(config_path: str, ssl_backbone_path: str | None,
+         supervised_backbone: bool, run_name: str | None,
          resume_from: str | None = None) -> None:
-    """Main RF-DETR fine-tuning pipeline."""
+    """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
 
-    # ---- Inisialisasi distributed PERTAMA KALI sebelum operasi apapun ----
-    rank, local_rank, world_size = setup_distributed()
-    is_main = (rank == 0)
+    # Determine backbone mode
+    if ssl_backbone_path:
+        mode_str = "SSL backbone (domain-adapted DINOv2)"
+        mode_suffix = "-ssl"
+    elif supervised_backbone:
+        mode_str = "ViT Supervised (ImageNet)"
+        mode_suffix = "-supervised"
+    else:
+        mode_str = "BASELINE (original DINOv2)"
+        mode_suffix = "-baseline"
 
-    if is_main:
-        print(f"[DDP] world_size={world_size}, rank={rank}, local_rank={local_rank}")
+    print("=" * 70)
+    print(f"RF-DETR Fine-Tuning — {mode_str}")
+    print("=" * 70)
 
-    # Determine mode
-    is_ssl = ssl_backbone_path is not None
-    mode_str = "WITH SSL backbone" if is_ssl else "BASELINE (original DINOv2)"
-
-    if is_main:
-        print("=" * 70)
-        print(f"RF-DETR Fine-Tuning — {mode_str}")
-        print("=" * 70)
-
-    # -------------------------------------------------------------------------
-    # Prepare dataset (COCO format)
-    # -------------------------------------------------------------------------
+    # ── Dataset Preparation ──────────────────────────────────────────────
     dataset_dir = cfg["data"]["dataset_dir"]
     data_fraction = cfg["data"].get("data_fraction", 1.0)
 
-    # Use separate dataset dir for fractional datasets to avoid overwriting
     if data_fraction < 1.0:
         frac_pct = int(data_fraction * 100)
         dataset_dir = f"{dataset_dir}_frac{frac_pct}"
-        cfg["data"]["dataset_dir"] = dataset_dir  # Update config for prepare_coco
 
-    # Check if COCO dataset exists; if not, run preparation
     coco_train_ann = Path(dataset_dir) / "train" / "_annotations.coco.json"
-    if is_main and not coco_train_ann.exists():
+    if not coco_train_ann.exists():
         print(f"\nCOCO dataset not found. Running data preparation (fraction={data_fraction})...")
         from src.data.prepare_coco import main as prepare_main
         prepare_main(config_path, data_fraction_override=data_fraction,
                      output_dir_override=dataset_dir)
-    elif is_main:
+    else:
         print(f"\nCOCO dataset found at: {dataset_dir}")
 
-    # Barrier: wait for rank 0 to finish data prep before others proceed
-    barrier()
-
-    # -------------------------------------------------------------------------
-    # Initialize RF-DETR model
-    # -------------------------------------------------------------------------
+    # ── Model + Backbone Injection ───────────────────────────────────────
     model_cfg = cfg["model"]
-    ModelClass = get_model_class(model_cfg["variant"])
-
-    if is_main:
-        print(f"\nInitializing {model_cfg['variant']}...")
-    model = ModelClass()
-
-    # -------------------------------------------------------------------------
-    # Inject SSL backbone and prepare pretrain_weights
-    # -------------------------------------------------------------------------
-    # IMPORTANT: RF-DETR's .train() re-loads rf-detr-small.pth internally,
-    # which overwrites any backbone weights we inject directly. To persist
-    # our SSL backbone, we must:
-    #   1. Inject SSL weights into the model
-    #   2. Save the full modified model to a temp checkpoint
-    #   3. Pass it to .train(pretrain_weights=...) so RF-DETR uses OUR weights
-    pretrain_weights_path = None
-
-    if is_ssl:
-        ckpt_cfg = cfg["checkpoint"]
-        output_dir_base = Path(ckpt_cfg["output_dir"])
-        output_dir_base.mkdir(parents=True, exist_ok=True)
-        pretrain_weights_path = str(output_dir_base / "rfdetr_with_ssl_backbone.pth")
-
-        if is_main:
-            # Only rank 0 does SSL injection and saves weights
-            inject_ssl_backbone(model, ssl_backbone_path)
-
-            # Save modified model as a full checkpoint for .train() to load.
-            internal_module = None
-            search_paths = [
-                "model.model.model",
-                "model.model",
-                "model",
-            ]
-
-            print("\n[SSL] Discovering RF-DETR internal structure:")
-            obj = model
-            depth = 0
-            while hasattr(obj, 'model') and depth < 5:
-                has_sd = callable(getattr(obj, 'state_dict', None))
-                print(f"[SSL]   {'model.' * depth}model → {type(obj).__name__} (state_dict={has_sd})")
-                obj = obj.model
-                depth += 1
-            has_sd = callable(getattr(obj, 'state_dict', None))
-            print(f"[SSL]   {'model.' * depth} → {type(obj).__name__} (state_dict={has_sd})")
-
-            for attr_path in search_paths:
-                obj = model
-                try:
-                    for attr in attr_path.split("."):
-                        obj = getattr(obj, attr)
-                    if callable(getattr(obj, 'state_dict', None)):
-                        internal_module = obj
-                        print(f"[SSL] Found saveable module at: {attr_path} ({type(obj).__name__})")
-                        break
-                except AttributeError:
-                    continue
-
-            if internal_module is not None:
-                torch.save(internal_module.state_dict(), pretrain_weights_path)
-                print(f"[SSL] Saved SSL-injected model to: {pretrain_weights_path}")
-            else:
-                print("[SSL] WARNING: Could not find internal module with state_dict().")
-                pretrain_weights_path = None
-
-        # Barrier: all ranks wait for rank 0 to finish saving weights
-        barrier()
-
-    # -------------------------------------------------------------------------
-    # Training
-    # -------------------------------------------------------------------------
     train_cfg = cfg["training"]
     ckpt_cfg = cfg["checkpoint"]
     log_cfg = cfg["logging"]
 
     # Resolve run name
-    final_run_name = run_name or log_cfg["wandb_run_name"]
-    if is_ssl:
-        final_run_name += "-ssl"
-    else:
-        final_run_name += "-baseline"
-
+    final_run_name = (run_name or log_cfg["wandb_run_name"]) + mode_suffix
     output_dir = Path(ckpt_cfg["output_dir"]) / final_run_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_main:
-        print(f"\nStarting training...")
-        print(f"  Epochs: {train_cfg['epochs']}")
-        print(f"  Batch size: {train_cfg['batch_size']}")
-        print(f"  Grad accum: {train_cfg['grad_accum_steps']}")
-        print(f"  Output: {output_dir}")
-        print(f"  W&B run: {final_run_name}")
-        if pretrain_weights_path:
-            print(f"  Pretrain weights: {pretrain_weights_path} (SSL-injected)")
-    # Resolve resume path: CLI arg > config
+    # Initialize model for backbone injection
+    pretrain_weights_path = None
+    ModelClass = get_model_class(model_cfg["variant"])
     resume_path = resume_from or train_cfg.get("resume_from")
-    if resume_path and is_main:
-        print(f"  Resume from: {resume_path}")
 
-    # Build training kwargs — following Roboflow docs:
-    # Do NOT pass 'devices' — DDP is handled externally by torchrun.
-    train_kwargs = {
+    if ssl_backbone_path or supervised_backbone:
+        print(f"\nInitializing {model_cfg['variant']} for backbone injection...")
+        model = ModelClass()
+
+        if ssl_backbone_path:
+            inject_ssl_backbone(model, ssl_backbone_path)
+        else:
+            inject_supervised_backbone(model)
+
+        pretrain_weights_path = str(output_dir / "rfdetr_injected_backbone.pth")
+        pretrain_weights_path = save_pretrain_weights(model, pretrain_weights_path)
+        del model
+        torch.cuda.empty_cache()
+
+    # ── Build PTL Components (RF-DETR Custom Training API) ───────────────
+    from rfdetr.config import TrainConfig
+
+    # Get model config class
+    ModelConfigClass = get_model_config_class(model_cfg["variant"])
+    model_config = ModelConfigClass(num_classes=model_cfg.get("num_classes", 1))
+
+    # Build aug_config from YAML or use default medical config
+    aug_cfg = cfg.get("augmentation", MEDICAL_AUG_CONFIG)
+
+    # Build TrainConfig with all parameters
+    train_config_kwargs = {
         "dataset_dir": dataset_dir,
         "epochs": train_cfg["epochs"],
         "batch_size": train_cfg["batch_size"],
         "grad_accum_steps": train_cfg["grad_accum_steps"],
         "output_dir": str(output_dir),
-        "device": local_rank,
-        "num_workers": 4,       
+        "lr": train_cfg.get("learning_rate", 1e-4),
+        "lr_encoder": train_cfg.get("lr_encoder", 5e-5),
+        "weight_decay": train_cfg.get("weight_decay", 1e-4),
+        "use_ema": True,
+        "checkpoint_interval": 10,
+        "num_workers": 4,
         "pin_memory": True,
-        "prefetch_factor": 4,  
+        "persistent_workers": True,
+        "prefetch_factor": 4,
     }
 
-    # Resume takes priority: loads model + optimizer + scheduler + epoch
-    # pretrain_weights only loads model weights (for fresh start with SSL backbone)
-    if resume_path:
-        train_kwargs["resume"] = resume_path
-    elif pretrain_weights_path:
-        train_kwargs["pretrain_weights"] = pretrain_weights_path
-
-    # Optional LR
-    if "learning_rate" in train_cfg:
-        train_kwargs["lr"] = train_cfg["learning_rate"]
-    
-    # Separate (lower) LR for backbone/encoder to preserve pretrained features
-    if "lr_encoder" in train_cfg:
-        train_kwargs["lr_encoder"] = train_cfg["lr_encoder"]
-
-    # W&B integration (Berikan argumen ini ke SEMUA rank untuk mencegah deadlock)
-    if log_cfg.get("use_wandb"):
-        train_kwargs["wandb"] = True
-        train_kwargs["project"] = log_cfg["wandb_project"]
-        train_kwargs["run"] = final_run_name
+    # Scheduler settings
+    if "lr_scheduler" in train_cfg:
+        train_config_kwargs["lr_scheduler"] = train_cfg["lr_scheduler"]
+    if "warmup_epochs" in train_cfg:
+        train_config_kwargs["warmup_epochs"] = train_cfg["warmup_epochs"]
 
     # Early stopping
     if train_cfg.get("early_stopping"):
-        train_kwargs["early_stopping"] = True
+        train_config_kwargs["early_stopping"] = True
         if "early_stopping_patience" in train_cfg:
-            train_kwargs["early_stopping_patience"] = train_cfg["early_stopping_patience"]
+            train_config_kwargs["early_stopping_patience"] = train_cfg["early_stopping_patience"]
         if "early_stopping_min_delta" in train_cfg:
-            train_kwargs["early_stopping_min_delta"] = train_cfg["early_stopping_min_delta"]
+            train_config_kwargs["early_stopping_min_delta"] = train_cfg["early_stopping_min_delta"]
 
-    # Sinkronisasi final sebelum semua rank mulai training bersama
-    barrier()
+    # Resume vs pretrain_weights
+    if resume_path:
+        train_config_kwargs["resume"] = resume_path
+    elif pretrain_weights_path:
+        train_config_kwargs["pretrain_weights"] = pretrain_weights_path
 
+    # Logging
+    if log_cfg.get("use_wandb"):
+        train_config_kwargs["wandb"] = True
+        train_config_kwargs["project"] = log_cfg["wandb_project"]
+        train_config_kwargs["run"] = final_run_name
+
+    # Augmentation
+    if aug_cfg:
+        train_config_kwargs["aug_config"] = aug_cfg
+
+    train_config = TrainConfig(**train_config_kwargs)
+
+    print(f"\nTraining Configuration:")
+    print(f"  Epochs: {train_config.epochs}")
+    print(f"  Batch size (per GPU): {train_config.batch_size}")
+    print(f"  Grad accum steps: {train_config.grad_accum_steps}")
+    print(f"  LR (decoder): {train_config.lr}")
+    print(f"  LR (encoder): {train_config.lr_encoder}")
+    print(f"  Scheduler: {train_cfg.get('lr_scheduler', 'step')}")
+    print(f"  Warmup epochs: {train_cfg.get('warmup_epochs', 0)}")
+    print(f"  Output: {output_dir}")
+    print(f"  W&B run: {final_run_name}")
+    if pretrain_weights_path:
+        print(f"  Pretrain weights: {pretrain_weights_path}")
+
+    # ── Build PTL Trainer with Custom Callbacks ──────────────────────────
+    from rfdetr.training import RFDETRModelModule, RFDETRDataModule, build_trainer
+    from src.callbacks.rsna_eval_callback import RSNAEvalCallback
+
+    module = RFDETRModelModule(model_config, train_config)
+    datamodule = RFDETRDataModule(model_config, train_config)
+
+    # Build trainer with DDP support
+    # From RF-DETR docs: devices="auto" is REQUIRED for multi-GPU
+    trainer = build_trainer(
+        train_config,
+        model_config,
+        strategy="ddp" if torch.cuda.device_count() > 1 else "auto",
+        devices="auto",
+    )
+
+    # Add RSNA evaluation callback (extends, not replaces)
+    rsna_callback = RSNAEvalCallback(
+        dataset_dir=dataset_dir,
+        eval_interval=1,
+        box_resize_factor=0.875,  # RSNA box resizing strategy
+    )
+    trainer.callbacks.append(rsna_callback)
+
+    print(f"\n  Devices: {torch.cuda.device_count()} GPU(s)")
+    eff_bs = train_config.batch_size * train_config.grad_accum_steps * max(1, torch.cuda.device_count())
+    print(f"  Effective batch size: {eff_bs}")
+    print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
+
+    # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
-    model.train(**train_kwargs)
-    total_time = time.time() - start_time
 
+    ckpt_path = train_config.resume if hasattr(train_config, 'resume') and train_config.resume else None
+    trainer.fit(module, datamodule, ckpt_path=ckpt_path)
+
+    total_time = time.time() - start_time
     print(f"\nTraining complete in {total_time / 60:.1f} minutes")
     print(f"Checkpoints saved to: {output_dir}")
 
-    # -------------------------------------------------------------------------
-    # Save metadata for comparison
-    # -------------------------------------------------------------------------
-    metadata = {
-        "mode": "ssl" if is_ssl else "baseline",
-        "ssl_backbone_path": ssl_backbone_path,
-        "model_variant": model_cfg["variant"],
-        "epochs": train_cfg["epochs"],
-        "batch_size": train_cfg["batch_size"],
-        "effective_batch_size": train_cfg["batch_size"] * train_cfg["grad_accum_steps"],
-        "training_time_minutes": round(total_time / 60, 2),
-        "output_dir": str(output_dir),
-    }
-
-    meta_path = output_dir / "training_metadata.json"
-    with open(meta_path, "w") as f:
-        json.dump(metadata, f, indent=2)
-    print(f"Metadata saved to: {meta_path}")
-
-    # Cleanup distributed
-    cleanup_distributed()
+    # ── Save Metadata ────────────────────────────────────────────────────
+    if trainer.is_global_zero:
+        metadata = {
+            "mode": "ssl" if ssl_backbone_path else ("supervised" if supervised_backbone else "baseline"),
+            "ssl_backbone_path": ssl_backbone_path,
+            "model_variant": model_cfg["variant"],
+            "epochs": train_cfg["epochs"],
+            "batch_size": train_cfg["batch_size"],
+            "grad_accum_steps": train_cfg["grad_accum_steps"],
+            "effective_batch_size": eff_bs,
+            "lr": train_cfg.get("learning_rate"),
+            "lr_encoder": train_cfg.get("lr_encoder"),
+            "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
+            "warmup_epochs": train_cfg.get("warmup_epochs", 0),
+            "data_fraction": data_fraction,
+            "training_time_minutes": round(total_time / 60, 2),
+            "output_dir": str(output_dir),
+        }
+        meta_path = output_dir / "training_metadata.json"
+        with open(meta_path, "w") as f:
+            json.dump(metadata, f, indent=2)
+        print(f"Metadata saved to: {meta_path}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="RF-DETR Fine-tuning for Pneumonia Detection")
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="configs/finetune_rfdetr.yaml",
-        help="Path to RF-DETR config YAML",
-    )
-    parser.add_argument(
-        "--ssl-backbone",
-        type=str,
-        default=None,
-        help="Path to SSL pre-trained backbone .pth file. "
-             "If omitted, trains with original DINOv2 weights (baseline).",
-    )
-    parser.add_argument(
-        "--run-name",
-        type=str,
-        default=None,
-        help="Custom W&B run name (default: from config + mode suffix)",
-    )
-    parser.add_argument(
-        "--resume",
-        type=str,
-        default=None,
-        help="Path to checkpoint to resume training from (.ckpt or .pth)."
-             " Overrides resume_from in config.",
-    )
+    parser.add_argument("--config", type=str, default="configs/finetune_rfdetr.yaml",
+                        help="Path to RF-DETR config YAML")
+    parser.add_argument("--ssl-backbone", type=str, default=None,
+                        help="Path to SSL pre-trained backbone .pth file.")
+    parser.add_argument("--supervised-backbone", action="store_true",
+                        help="Use ImageNet-supervised ViT-S/16 backbone (from timm).")
+    parser.add_argument("--run-name", type=str, default=None,
+                        help="Custom W&B run name (default: from config + mode suffix)")
+    parser.add_argument("--resume", type=str, default=None,
+                        help="Path to checkpoint to resume training from.")
     args = parser.parse_args()
-    main(args.config, args.ssl_backbone, args.run_name, args.resume)
+
+    main(args.config, args.ssl_backbone, args.supervised_backbone,
+         args.run_name, args.resume)

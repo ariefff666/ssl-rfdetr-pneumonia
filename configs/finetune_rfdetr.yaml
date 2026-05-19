@@ -19,15 +19,16 @@ model:
   variant: "RFDETRSmall"
   num_classes: 1                  # Single class: "Lung Opacity" (pneumonia)
 
-# --- Training ---
+# --- Training (Sesuai Proposal Tabel III-6 + RF-DETR Docs) ---
 training:
   epochs: 50
-  batch_size: 8                   # Per-GPU; with grad_accum=4 → effective batch = 16
-  grad_accum_steps: 2
-  # NOTE: 'devices' not set here — DDP handled externally by torchrun
-  learning_rate: 0.0001            # LR for detection head (decoder)
-  lr_encoder: 0.00001              # LR for backbone — 10x lower to preserve SSL features
-  weight_decay: 0.0001
+  batch_size: 8                   # Per-GPU; 8 × 1 × 2 GPUs = 16 effective batch size
+  grad_accum_steps: 1             # No accumulation needed (batch_size=8 × 2 GPUs = 16)
+  learning_rate: 0.0001            # LR for detection head (decoder) - Proposal Tabel III-6
+  lr_encoder: 0.00005              # LR for backbone — Proposal Tabel III-6
+  weight_decay: 0.0001             # L2 regularization - Proposal Tabel III-6
+  lr_scheduler: "cosine"           # Cosine Annealing - Proposal Tabel III-6
+  warmup_epochs: 2                 # Gradual warmup - Proposal Tabel III-6
   resume_from: null                # Path to checkpoint.pth to resume training from
 
   # Early stopping
@@ -39,7 +40,7 @@ training:
 ssl:
   # Set to path of SSL-pretrained backbone to use Domain-Adapted weights
   # Set to null for baseline (original DINOv2 weights)
-  pretrained_backbone: null       # e.g., "/kaggle/working/checkpoints/ssl/backbone_epoch_50.pth"
+  pretrained_backbone: null       # e.g., "/kaggle/working/checkpoints/ssl/backbone_epoch_100.pth"
 
 # --- Checkpointing ---
 checkpoint:
@@ -49,4 +50,19 @@ checkpoint:
 logging:
   use_wandb: true
   wandb_project: "ssl-rfdetr-pneumonia"
-  wandb_run_name: "rfdetr-finetune-02"
+  wandb_run_name: "rfdetr-finetune"
+
+# --- Augmentation (Medical CXR — Sesuai Proposal Tabel III-7) ---
+augmentation:
+  HorizontalFlip:
+    p: 0.5
+  RandomBrightnessContrast:
+    brightness_limit: 0.2
+    contrast_limit: 0.2
+    p: 0.3
+  GaussianBlur:
+    blur_limit: [3, 7]
+    p: 0.1
+  GaussNoise:
+    var_limit: [10, 50]
+    p: 0.1

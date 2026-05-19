@@ -123,10 +123,14 @@ def load_model(checkpoint_path):
     return model
 
 
-def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01):
+def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
+                  box_resize_factor=0.875):
     """
     Run RSNA evaluation with optimal threshold search.
     Inference runs once at low threshold, then we sweep to find best score.
+
+    Args:
+        box_resize_factor: Resize predicted boxes by this factor (0.875 = RSNA strategy).
     """
     from PIL import Image
 
@@ -172,6 +176,14 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01):
                 for box, conf in zip(detections.xyxy, detections.confidence):
                     x1, y1, x2, y2 = box.tolist() if hasattr(box, 'tolist') else box
                     c = conf.item() if hasattr(conf, 'item') else float(conf)
+                    # Apply box resizing (shrink boxes toward center)
+                    if box_resize_factor != 1.0:
+                        cx = (x1 + x2) / 2
+                        cy = (y1 + y2) / 2
+                        w = (x2 - x1) * box_resize_factor
+                        h = (y2 - y1) * box_resize_factor
+                        x1, y1 = cx - w/2, cy - h/2
+                        x2, y2 = cx + w/2, cy + h/2
                     pred_boxes.append([x1, y1, x2, y2, c])
             all_preds[img_id] = pred_boxes
         except Exception:
@@ -180,7 +192,7 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01):
     print(f"  Inference done. Searching optimal threshold...")
 
     # Step 2: Sweep confidence thresholds
-    thresholds_to_try = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6]
+    thresholds_to_try = [round(t, 2) for t in np.arange(0.01, 0.96, 0.02)]  # 50 points
     best_score = -1
     best_threshold = 0.3
     best_results = None
@@ -265,6 +277,8 @@ def main():
                         help="Dataset split to evaluate on")
     parser.add_argument("--conf-threshold", type=float, default=0.01,
                         help="Confidence threshold for predictions")
+    parser.add_argument("--box-resize-factor", type=float, default=0.875,
+                        help="Box resize factor (0.875 = RSNA shrink strategy)")
     parser.add_argument("--model-name", type=str, default="Model",
                         help="Name for display (e.g., 'SSL frac10')")
     parser.add_argument("--output", type=str, default=None,
@@ -274,7 +288,8 @@ def main():
     print(f"Loading model from: {args.checkpoint}")
     model = load_model(args.checkpoint)
 
-    results = evaluate_rsna(model, args.dataset_dir, args.split, args.conf_threshold)
+    results = evaluate_rsna(model, args.dataset_dir, args.split, args.conf_threshold,
+                            args.box_resize_factor)
     if results is None:
         sys.exit(1)
 

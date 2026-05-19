@@ -206,9 +206,9 @@ def main(config_path: str, data_fraction_override: float | None = None,
 
     print(f"\nSplit: train={len(train_ids)}, valid={len(valid_ids)}, test={len(test_ids)}")
 
-    # --- PENGATURAN DATA 90/10 BASELINE & DATA FRACTION ---
+    # --- BALANCED SAMPLING 1:1 (Sesuai Proposal Tabel III-3) ---
     data_fraction = cfg["data"].get("data_fraction", 1.0)
-    
+
     import numpy as np
     rng = np.random.RandomState(42)  # Seed tetap agar subset data fraction konsisten
 
@@ -216,25 +216,45 @@ def main(config_path: str, data_fraction_override: float | None = None,
     train_pos = [pid for pid in train_ids if pid in positive_patients]
     train_neg = [pid for pid in train_ids if pid not in positive_patients]
 
-    # 2. Buat Baseline 100% dengan Rasio 90% Positif / 10% Negatif
+    # 2. Buat Baseline 100% dengan Rasio 1:1 (Balanced Sampling)
     # Positif diambil semua (100% dari data beranotasi)
     n_pos_base = len(train_pos)
-    # Negatif diambil sebanyak 1/9 dari jumlah positif
-    n_neg_base = int(n_pos_base / 9.0) 
+    # Negatif di-sample sebanyak jumlah positif (1:1 ratio)
+    n_neg_base = n_pos_base
     # Pastikan tidak melebihi stok data negatif yang ada
     n_neg_base = min(n_neg_base, len(train_neg))
 
-    sampled_neg_base = rng.choice(train_neg, size=n_neg_base, replace=False).tolist()
+    # Stratified sub-sampling: pertahankan proporsi Normal vs Not Normal/Other
+    # dari class_info untuk sub-sampling negatif
+    neg_class_map = patient_classes.set_index("patientId")["class"].to_dict()
+    train_neg_normal = [pid for pid in train_neg if neg_class_map.get(pid) == "Normal"]
+    train_neg_other = [pid for pid in train_neg if neg_class_map.get(pid) != "Normal"]
+
+    # Hitung proporsi dan sample secara stratified
+    total_neg_available = len(train_neg_normal) + len(train_neg_other)
+    if total_neg_available > 0 and n_neg_base < total_neg_available:
+        ratio_normal = len(train_neg_normal) / total_neg_available
+        n_normal_sample = int(n_neg_base * ratio_normal)
+        n_other_sample = n_neg_base - n_normal_sample
+        # Clamp ke jumlah yang tersedia
+        n_normal_sample = min(n_normal_sample, len(train_neg_normal))
+        n_other_sample = min(n_other_sample, len(train_neg_other))
+
+        sampled_normal = rng.choice(train_neg_normal, size=n_normal_sample, replace=False).tolist()
+        sampled_other = rng.choice(train_neg_other, size=n_other_sample, replace=False).tolist()
+        sampled_neg_base = sampled_normal + sampled_other
+    else:
+        sampled_neg_base = train_neg[:n_neg_base]
 
     base_train_pos = train_pos
     base_train_neg = sampled_neg_base
 
-    print(f"\n[Data Balance] Membentuk Baseline Training 90/10:")
-    print(f"  Positif (90%): {len(base_train_pos)} gambar")
-    print(f"  Negatif (10%): {len(base_train_neg)} gambar")
+    print(f"\n[Data Balance] Membentuk Baseline Training 1:1 (Balanced Sampling):")
+    print(f"  Positif: {len(base_train_pos)} gambar")
+    print(f"  Negatif: {len(base_train_neg)} gambar")
     print(f"  Total Baseline (100%): {len(base_train_pos) + len(base_train_neg)} gambar")
 
-    # 3. Terapkan Data Fraction berdasarkan Baseline 90/10
+    # 3. Terapkan Data Fraction berdasarkan Baseline 1:1
     if data_fraction < 1.0:
         n_pos_frac = max(1, int(len(base_train_pos) * data_fraction))
         n_neg_frac = max(1, int(len(base_train_neg) * data_fraction))
@@ -245,14 +265,14 @@ def main(config_path: str, data_fraction_override: float | None = None,
         train_ids = final_pos + final_neg
         rng.shuffle(train_ids)
 
-        print(f"\n[Data Fraction] Menggunakan {data_fraction*100:.0f}% dari Baseline 90/10:")
+        print(f"\n[Data Fraction] Menggunakan {data_fraction*100:.0f}% dari Baseline 1:1:")
         print(f"  Positif: {len(final_pos)}, Negatif: {len(final_neg)}")
         print(f"  Total Training Saat Ini: {len(train_ids)} gambar")
         print(f"  (Valid/Test tidak diubah agar komparasi adil)")
     else:
         train_ids = base_train_pos + base_train_neg
         rng.shuffle(train_ids)
-        print(f"\n[Data Fraction] Menggunakan 100% penuh dari Baseline 90/10")
+        print(f"\n[Data Fraction] Menggunakan 100% penuh dari Baseline 1:1")
 
     # Build records
     train_records = [{"patientId": pid} for pid in train_ids]

@@ -28,10 +28,10 @@ model:
 
 # --- SSL Training ---
 training:
-  epochs: 50
+  epochs: 100                      # Sesuai proposal Tabel III-5
   batch_size: 16                  # Per-GPU batch size (T4 16GB limit). Effective = 16 × 2 GPUs = 32
-  learning_rate: 0.0003           # Base LR (will be scaled by linear warmup)
-  weight_decay: 0.05
+  learning_rate: 0.0005           # Base LR - Proposal Tabel III-5
+  weight_decay: 0.04              # Weight Decay - Proposal Tabel III-5
   warmup_epochs: 5
   min_lr: 0.000001
   momentum_teacher: 0.996         # EMA momentum for teacher network
