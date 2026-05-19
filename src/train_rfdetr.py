@@ -386,31 +386,19 @@ def main(config_path: str, ssl_backbone_path: str | None,
     # ── Dataset Preparation ──────────────────────────────────────────────
     # NOTE: dataset_dir from config already includes fraction suffix
     # (set by run_kaggle.sh temp config). Do NOT append _frac again.
+    # NOTE: This script runs as a SINGLE process. Lightning's build_trainer()
+    # handles DDP internally — do NOT use torchrun with this script.
     dataset_dir = cfg["data"]["dataset_dir"]
     data_fraction = cfg["data"].get("data_fraction", 1.0)
 
-    # Rank-aware data preparation (only rank 0 prepares, others wait)
-    # This prevents race conditions when torchrun spawns multiple processes
-    rank = int(os.environ.get("RANK", 0))
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-
     coco_train_ann = Path(dataset_dir) / "train" / "_annotations.coco.json"
-    if rank == 0 and not coco_train_ann.exists():
+    if not coco_train_ann.exists():
         print(f"\nCOCO dataset not found. Running data preparation (fraction={data_fraction})...")
         from src.data.prepare_coco import main as prepare_main
         prepare_main(config_path, data_fraction_override=data_fraction,
                      output_dir_override=dataset_dir)
-    elif rank == 0:
+    else:
         print(f"\nCOCO dataset found at: {dataset_dir}")
-
-    # File-based barrier: non-rank-0 processes wait for dataset to be ready
-    if world_size > 1:
-        import torch.distributed as dist
-        if not dist.is_initialized():
-            dist.init_process_group(backend="nccl", init_method="env://")
-        dist.barrier()
-        if rank != 0:
-            print(f"[Rank {rank}] Dataset ready at: {dataset_dir}")
 
     # ── Model + Backbone Injection ───────────────────────────────────────
     model_cfg = cfg["model"]

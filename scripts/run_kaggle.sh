@@ -130,20 +130,12 @@ if [ "$SKIP_SSL" -eq 0 ]; then
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
-    # DDP handled internally by RF-DETR via devices="auto" in train_rfdetr.py
-    # torchrun only needed for spawning processes
-    if [ "${TOTAL_GPUS}" -gt 1 ]; then
-        torchrun --nproc_per_node=${TOTAL_GPUS} --master_port=29500 \
-            -m src.train_rfdetr \
-            --config "${TEMP_CONFIG}" \
-            --ssl-backbone "${FINAL_BACKBONE}" \
-            --run-name "${RUN_NAME}"
-    else
-        python3 -m src.train_rfdetr \
-            --config "${TEMP_CONFIG}" \
-            --ssl-backbone "${FINAL_BACKBONE}" \
-            --run-name "${RUN_NAME}"
-    fi
+    # DDP handled INTERNALLY by Lightning via build_trainer(devices="auto")
+    # Do NOT use torchrun — it causes double-DDP deadlock
+    python3 -m src.train_rfdetr \
+        --config "${TEMP_CONFIG}" \
+        --ssl-backbone "${FINAL_BACKBONE}" \
+        --run-name "${RUN_NAME}"
 fi
 
 # ==============================================================================
@@ -154,16 +146,9 @@ echo "============================================================"
 echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
 echo "============================================================"
 
-if [ "${TOTAL_GPUS}" -gt 1 ]; then
-    torchrun --nproc_per_node=${TOTAL_GPUS} --master_port=29501 \
-        -m src.train_rfdetr \
-        --config "${TEMP_CONFIG}" \
-        --run-name "${RUN_NAME}"
-else
-    python3 -m src.train_rfdetr \
-        --config "${TEMP_CONFIG}" \
-        --run-name "${RUN_NAME}"
-fi
+python3 -m src.train_rfdetr \
+    --config "${TEMP_CONFIG}" \
+    --run-name "${RUN_NAME}"
 
 # ==============================================================================
 # PHASE 2C: RF-DETR Fine-tune — ViT Supervised (ImageNet)
@@ -173,18 +158,10 @@ echo "============================================================"
 echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
 echo "============================================================"
 
-if [ "${TOTAL_GPUS}" -gt 1 ]; then
-    torchrun --nproc_per_node=${TOTAL_GPUS} --master_port=29502 \
-        -m src.train_rfdetr \
-        --config "${TEMP_CONFIG}" \
-        --supervised-backbone \
-        --run-name "${RUN_NAME}"
-else
-    python3 -m src.train_rfdetr \
-        --config "${TEMP_CONFIG}" \
-        --supervised-backbone \
-        --run-name "${RUN_NAME}"
-fi
+python3 -m src.train_rfdetr \
+    --config "${TEMP_CONFIG}" \
+    --supervised-backbone \
+    --run-name "${RUN_NAME}"
 
 # ==============================================================================
 # PHASE 3: RSNA Standalone Evaluation (valid + test splits)
