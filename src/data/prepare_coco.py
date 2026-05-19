@@ -110,12 +110,15 @@ def build_coco_annotation(
 
         # Copy image to split directory
         dst_file = split_dir / filename
-        if not dst_file.exists():
+        if not dst_file.exists() and not dst_file.is_symlink():
             # Use symlink on Linux (Kaggle) for speed, copy on Windows
             try:
-                os.symlink(src_file, dst_file)
-            except (OSError, NotImplementedError):
-                shutil.copy2(src_file, dst_file)
+                os.symlink(src_file.resolve(), dst_file)
+            except (OSError, NotImplementedError, FileExistsError):
+                try:
+                    shutil.copy2(src_file, dst_file)
+                except (shutil.SameFileError, FileExistsError):
+                    pass  # File already exists, skip
 
         # Get image dimensions — RSNA images are 1024x1024
         img_width, img_height = 1024, 1024
