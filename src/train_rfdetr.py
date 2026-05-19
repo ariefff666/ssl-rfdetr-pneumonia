@@ -510,13 +510,16 @@ def main(config_path: str, ssl_backbone_path: str | None,
     module = RFDETRModelModule(model_config, train_config)
     datamodule = RFDETRDataModule(model_config, train_config)
 
-    # Build trainer with DDP support
-    # From RF-DETR docs: devices="auto" is REQUIRED for multi-GPU
+    # IMPORTANT: DDP on Kaggle T4 is unreliable (both torchrun and Lightning
+    # internal DDP cause deadlocks). Use single GPU with gradient accumulation
+    # to achieve the same effective batch size:
+    #   batch_size=8 × grad_accum=2 × 1 GPU = 16 effective
+    num_gpus = torch.cuda.device_count()
     trainer = build_trainer(
         train_config,
         model_config,
-        strategy="ddp" if torch.cuda.device_count() > 1 else "auto",
-        devices="auto",
+        devices=1,           # Single GPU — avoids DDP deadlock on Kaggle
+        strategy="auto",     # Let Lightning choose (no DDP)
     )
 
     # Add RSNA evaluation callback (extends, not replaces)
@@ -527,8 +530,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
     )
     trainer.callbacks.append(rsna_callback)
 
-    print(f"\n  Devices: {torch.cuda.device_count()} GPU(s)")
-    eff_bs = train_config.batch_size * train_config.grad_accum_steps * max(1, torch.cuda.device_count())
+    eff_bs = train_config.batch_size * train_config.grad_accum_steps
+    print(f"\n  Devices: 1 GPU (of {num_gpus} available — DDP disabled for Kaggle stability)")
     print(f"  Effective batch size: {eff_bs}")
     print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
 

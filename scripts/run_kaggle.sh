@@ -1,13 +1,22 @@
 #!/bin/bash
 # ==============================================================================
-# run_kaggle.sh — Run SSL + Baseline + Supervised experiments for one data fraction
+# run_kaggle.sh — Full experiment pipeline for one data fraction
 #
-# Uses RF-DETR Custom Training API with RSNA eval callback.
-# DDP handled internally by RF-DETR via devices="auto".
+# Phases:
+#   0. (Optional) SSL Pre-training — resume from checkpoint to 100 epochs
+#   1. Prepare COCO dataset (1:1 balanced sampling)
+#   2A. RF-DETR Fine-tune — SSL backbone
+#   2B. RF-DETR Fine-tune — Baseline (original DINOv2)
+#   2C. RF-DETR Fine-tune — ViT Supervised (ImageNet)
+#   3. RSNA Standalone Evaluation (valid + test)
+#   4. Visualizations
+#
+# IMPORTANT: Do NOT use torchrun. Lightning handles DDP internally via
+#            build_trainer(devices="auto", strategy="ddp").
 #
 # Usage:
-#   bash scripts/run_kaggle.sh 0.1     # Run 10% fraction
-#   bash scripts/run_kaggle.sh 0.25    # Run 25% fraction
+#   bash scripts/run_kaggle.sh 0.1           # Fine-tune only (10%)
+#   bash scripts/run_kaggle.sh 0.1 --ssl     # Include SSL pre-training
 #
 # Background:
 #   nohup bash scripts/run_kaggle.sh 0.1 > /kaggle/working/pipeline.log 2>&1 &
@@ -15,8 +24,13 @@
 
 set -e
 
-# --- Parse fraction argument ---
+# --- Parse arguments ---
 FRACTION="${1:-0.1}"
+RUN_SSL_PRETRAIN=0
+if [ "${2}" = "--ssl" ]; then
+    RUN_SSL_PRETRAIN=1
+fi
+
 FRAC_PCT=$(python3 -c "print(int(float('${FRACTION}') * 100))")
 echo "============================================================"
 echo "Pipeline: Fraction ${FRAC_PCT}% — $(date)"
@@ -25,6 +39,9 @@ echo "============================================================"
 # --- NCCL Fix for Kaggle ---
 export NCCL_P2P_DISABLE=1
 export NCCL_IB_DISABLE=1
+
+# --- Clean up stale torchrun env vars to prevent conflicts ---
+unset RANK LOCAL_RANK WORLD_SIZE MASTER_ADDR MASTER_PORT GROUP_RANK LOCAL_WORLD_SIZE
 
 # --- Setup ---
 pip install -q rfdetr albumentations wandb pycocotools scikit-learn tqdm pyyaml seaborn faster-coco-eval timm scipy
@@ -38,30 +55,33 @@ touch src/__init__.py src/data/__init__.py src/models/__init__.py src/utils/__in
 # --- GPU Detection ---
 TOTAL_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count())")
 echo "Detected ${TOTAL_GPUS} GPU(s)"
+echo "DDP: handled internally by Lightning (devices='auto')"
 
 # ==============================================================================
 # INPUT PATHS
 # ==============================================================================
 
-# SSL Backbone (dari Phase 2 SSL pre-training — 100 epoch)
-BACKBONE_INPUT_PATH="/kaggle/input/datasets/arief666/rfdetr-ssl-backbone-100ep/backbone_epoch_100.pth"
+# SSL Backbone checkpoint (for resume or fine-tuning)
+SSL_CKPT_RESUME="/kaggle/input/datasets/arief666/rfdetr-ssl-checkpoint/ssl_checkpoint.pth"
+BACKBONE_100EP="/kaggle/input/datasets/arief666/rfdetr-ssl-backbone-100ep/backbone_epoch_100.pth"
+BACKBONE_50EP="/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_50 (p16).pth"
 
-# Fallback: 50 epoch backbone
-if [ ! -f "$BACKBONE_INPUT_PATH" ]; then
-    BACKBONE_INPUT_PATH="/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_50 (p16).pth"
-fi
-
-# ==============================================================================
-# Verifikasi backbone
-# ==============================================================================
-if [ ! -f "$BACKBONE_INPUT_PATH" ]; then
-    echo "WARNING: SSL Backbone not found. Skipping SSL experiments."
-    SKIP_SSL=1
+# Determine best available backbone
+if [ -f "$BACKBONE_100EP" ]; then
+    FINAL_BACKBONE="$BACKBONE_100EP"
+    echo "SSL Backbone: ${FINAL_BACKBONE} (100 epoch)"
+elif [ -f "$BACKBONE_50EP" ]; then
+    FINAL_BACKBONE="$BACKBONE_50EP"
+    echo "SSL Backbone: ${FINAL_BACKBONE} (50 epoch — will resume to 100 if --ssl flag set)"
 else
-    SKIP_SSL=0
-    echo "SSL Backbone: ${BACKBONE_INPUT_PATH}"
+    FINAL_BACKBONE=""
+    echo "WARNING: No SSL backbone found. SSL experiments will be skipped."
 fi
-FINAL_BACKBONE="$BACKBONE_INPUT_PATH"
+
+SKIP_SSL=0
+if [ -z "$FINAL_BACKBONE" ]; then
+    SKIP_SSL=1
+fi
 
 # --- Output directories ---
 RUN_NAME="rfdetr-frac${FRAC_PCT}"
@@ -78,6 +98,47 @@ fi
 
 # --- Temp config ---
 TEMP_CONFIG="/tmp/finetune_frac${FRAC_PCT}.yaml"
+
+# ==============================================================================
+# PHASE 0 (Optional): SSL Pre-training — Resume to 100 epochs
+# ==============================================================================
+if [ "$RUN_SSL_PRETRAIN" -eq 1 ]; then
+    echo ""
+    echo "============================================================"
+    echo "PHASE 0: SSL Pre-training (DINOv2 continual, target: 100 epochs)"
+    echo "============================================================"
+
+    SSL_RESUME_ARG=""
+    if [ -f "$SSL_CKPT_RESUME" ]; then
+        echo "=> Resuming from: ${SSL_CKPT_RESUME}"
+        SSL_RESUME_ARG="--resume ${SSL_CKPT_RESUME}"
+    else
+        echo "=> Starting from scratch (no resume checkpoint found)"
+    fi
+
+    # SSL pre-training uses ALL images (no fraction), DDP via torchrun
+    # (SSL training uses custom DDP, not Lightning)
+    if [ "${TOTAL_GPUS}" -gt 1 ]; then
+        torchrun --nproc_per_node=${TOTAL_GPUS} --master_port=29500 \
+            -m src.train_ssl \
+            --config configs/ssl_pretrain.yaml \
+            ${SSL_RESUME_ARG}
+    else
+        python3 -m src.train_ssl \
+            --config configs/ssl_pretrain.yaml \
+            ${SSL_RESUME_ARG}
+    fi
+
+    # Update backbone path to the newly trained one
+    NEW_BACKBONE="/kaggle/working/checkpoints/ssl/backbone_epoch_100.pth"
+    if [ -f "$NEW_BACKBONE" ]; then
+        FINAL_BACKBONE="$NEW_BACKBONE"
+        echo "=> SSL pre-training complete. Backbone: ${FINAL_BACKBONE}"
+    else
+        echo "=> WARNING: Expected backbone not found at ${NEW_BACKBONE}"
+        echo "=> Using available backbone: ${FINAL_BACKBONE}"
+    fi
+fi
 
 # ==============================================================================
 # PHASE 1: Prepare COCO dataset (1:1 balanced sampling)
@@ -130,8 +191,7 @@ if [ "$SKIP_SSL" -eq 0 ]; then
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
-    # DDP handled INTERNALLY by Lightning via build_trainer(devices="auto")
-    # Do NOT use torchrun — it causes double-DDP deadlock
+    # Lightning handles DDP internally — just run python3
     python3 -m src.train_rfdetr \
         --config "${TEMP_CONFIG}" \
         --ssl-backbone "${FINAL_BACKBONE}" \
