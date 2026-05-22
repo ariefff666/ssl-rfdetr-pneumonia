@@ -314,7 +314,11 @@ echo "============================================================"
 if [ "$RUN_DDP" -eq 1 ]; then
     echo ""
     echo "============================================================"
-    echo "DONE: DDP timing run (${FRAC_PCT}%) — validation/evaluation skipped by design"
+    if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
+        echo "DONE: DDP validation smoke run (${FRAC_PCT}%) — standalone evaluation skipped by design"
+    else
+        echo "DONE: DDP timing run (${FRAC_PCT}%) — validation/evaluation skipped by design"
+    fi
     echo "  SSL checkpoints:        ${SSL_DIR}"
     echo "  Baseline checkpoints:   ${BASELINE_DIR}"
     echo "  Supervised checkpoints: ${SUPERVISED_DIR}"
