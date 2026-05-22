@@ -510,16 +510,29 @@ def main(config_path: str, ssl_backbone_path: str | None,
     module = RFDETRModelModule(model_config, train_config)
     datamodule = RFDETRDataModule(model_config, train_config)
 
-    # IMPORTANT: DDP on Kaggle T4 deadlocks (both torchrun and Lightning spawn).
-    # DataParallel (DP) runs in a SINGLE process with batch split across GPUs —
-    # no spawning, no NCCL, no deadlock.
+    # Multi-GPU strategy selection:
+    # - DDP (torchrun): deadlocks on Kaggle T4 ❌
+    # - DP: removed from Lightning ❌
+    # - ddp_spawn: uses mp.spawn() from single process ✅
+    # - Fallback: single GPU + grad_accum=2
     num_gpus = torch.cuda.device_count()
-    use_dp = num_gpus > 1
+
+    if num_gpus > 1:
+        strategy = "ddp_spawn"
+        devices = num_gpus
+        eff_bs = train_config.batch_size * train_config.grad_accum_steps * num_gpus
+        strategy_label = f"ddp_spawn ({num_gpus} GPUs)"
+    else:
+        strategy = "auto"
+        devices = 1
+        eff_bs = train_config.batch_size * train_config.grad_accum_steps
+        strategy_label = "single GPU"
+
     trainer = build_trainer(
         train_config,
         model_config,
-        devices=num_gpus if use_dp else 1,
-        strategy="dp" if use_dp else "auto",
+        devices=devices,
+        strategy=strategy,
     )
 
     # Add RSNA evaluation callback (extends, not replaces)
@@ -530,10 +543,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
     )
     trainer.callbacks.append(rsna_callback)
 
-    eff_bs = train_config.batch_size * train_config.grad_accum_steps * num_gpus
-    strategy_name = "DataParallel (dp)" if use_dp else "single GPU"
-    print(f"\n  Devices: {num_gpus} GPU(s) — {strategy_name}")
-    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps} × gpus={num_gpus})")
+    print(f"\n  Devices: {devices} GPU(s) — {strategy_label}")
+    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps} × gpus={devices})")
     print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
 
     # ── Train ────────────────────────────────────────────────────────────
