@@ -72,8 +72,23 @@ def _env_world_size() -> int:
     return int(os.environ.get("WORLD_SIZE", "1"))
 
 
+def _env_local_rank() -> int:
+    """Return torchrun local rank if present; otherwise local GPU 0."""
+    return int(os.environ.get("LOCAL_RANK", "0"))
+
+
 def _is_rank_zero() -> bool:
     return _env_rank() == 0
+
+
+def _bind_cuda_device_for_rank() -> None:
+    """Bind each torchrun worker to its own GPU before any CUDA work starts."""
+    if not torch.cuda.is_available() or "LOCAL_RANK" not in os.environ:
+        return
+
+    local_rank = _env_local_rank()
+    if local_rank < torch.cuda.device_count():
+        torch.cuda.set_device(local_rank)
 
 
 def _wait_for_path(path: Path, timeout_sec: int = 1800) -> None:
@@ -421,8 +436,11 @@ def main(config_path: str, ssl_backbone_path: str | None,
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
+    local_rank = _env_local_rank()
     world_size = _env_world_size()
     distributed = ddp or world_size > 1 or strategy.startswith("ddp")
+    if distributed:
+        _bind_cuda_device_for_rank()
 
     train_cfg = cfg["training"]
     if epochs is not None:
@@ -600,6 +618,13 @@ def main(config_path: str, ssl_backbone_path: str | None,
     datamodule = RFDETRDataModule(model_config, train_config)
 
     num_gpus = torch.cuda.device_count()
+    if distributed:
+        current_device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+        print(
+            f"[DDP] rank={rank}/{world_size} local_rank={local_rank} "
+            f"visible_gpus={num_gpus} current_device={current_device}",
+            flush=True,
+        )
     trainer_devices = _parse_devices_arg(devices if devices is not None else ("auto" if distributed else 1))
     trainer_strategy = strategy
     if distributed and trainer_strategy == "auto":
