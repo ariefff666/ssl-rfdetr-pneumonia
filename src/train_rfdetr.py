@@ -31,7 +31,8 @@ Usage:
     torchrun --nproc_per_node=2 -m src.train_rfdetr \\
         --config configs/finetune_rfdetr.yaml \\
         --run-name rfdetr-baseline-ddp \\
-        --ddp --strategy ddp --grad-accum-steps 1 --num-workers 2
+        --ddp --strategy ddp_find_unused_parameters_true \\
+        --grad-accum-steps 1 --num-workers 2
 """
 
 import argparse
@@ -599,7 +600,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
     trainer_devices = _parse_devices_arg(devices if devices is not None else ("auto" if distributed else 1))
     trainer_strategy = strategy
     if distributed and trainer_strategy == "auto":
-        trainer_strategy = "ddp"
+        trainer_strategy = "ddp_find_unused_parameters_true"
 
     trainer_kwargs = {
         "devices": trainer_devices,

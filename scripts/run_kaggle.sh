@@ -96,14 +96,14 @@ if [ "$RUN_DDP" -eq 1 ]; then
     TRAIN_LAUNCH=(torchrun --nproc_per_node="${TOTAL_GPUS}" --master_port=29501 -m src.train_rfdetr)
     TRAIN_EXTRA_ARGS=(
         --ddp
-        --strategy ddp
+        --strategy ddp_find_unused_parameters_true
         --grad-accum-steps 1
         --num-workers 2
         --rsna-eval-interval 0
         --limit-val-batches 0
         --num-sanity-val-steps 0
     )
-    echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, validation disabled, grad_accum_steps=1, workers/rank=2)"
+    echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, validation disabled, grad_accum_steps=1, workers/rank=2)"
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
 fi
