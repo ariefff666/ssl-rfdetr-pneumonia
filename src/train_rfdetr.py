@@ -636,7 +636,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 elapsed,
                 logger=True,
                 prog_bar=False,
-                rank_zero_only=True,
+                rank_zero_only=False,
                 sync_dist=trainer.world_size > 1,
             )
             if trainer.is_global_zero:
@@ -658,7 +658,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 elapsed,
                 logger=True,
                 prog_bar=False,
-                rank_zero_only=True,
+                rank_zero_only=False,
                 sync_dist=trainer.world_size > 1,
             )
             if trainer.is_global_zero:
