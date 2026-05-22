@@ -111,6 +111,23 @@ def _parse_devices_arg(devices: str | int | None) -> str | int:
     return devices
 
 
+def _train_config_accepts(config_cls, name: str) -> bool:
+    """Return whether the installed RF-DETR TrainConfig accepts a field."""
+    fields = getattr(config_cls, "__dataclass_fields__", None)
+    if fields is not None:
+        return name in fields
+
+    try:
+        import inspect
+        params = inspect.signature(config_cls).parameters
+    except (TypeError, ValueError):
+        return False
+
+    if name in params:
+        return True
+    return any(param.kind == param.VAR_KEYWORD for param in params.values())
+
+
 def get_model_config_class(variant: str):
     """Get the RF-DETR config class for the given variant."""
     from rfdetr.config import (
@@ -558,6 +575,23 @@ def main(config_path: str, ssl_backbone_path: str | None,
         "prefetch_factor": 4,
     }
 
+    ddp_optional_kwargs = {}
+    if distributed:
+        ddp_optional_kwargs = {
+            # RF-DETR logs many train/* metrics on epoch level. In DDP these
+            # must be reduced across ranks to avoid Lightning warnings and
+            # rank-local W&B values.
+            "train_log_sync_dist": True,
+            # RF-DETR can run trainer.test() at fit end. Keep DDP runs focused
+            # on per-epoch validation; standalone RSNA eval handles final tests.
+            "run_test": False,
+            # Matches the RF-DETR Custom Training API DDP example.
+            "sync_bn": True,
+        }
+        for key, value in ddp_optional_kwargs.items():
+            if _train_config_accepts(TrainConfig, key):
+                train_config_kwargs[key] = value
+
     if "eval_interval" in train_cfg:
         train_config_kwargs["eval_interval"] = train_cfg["eval_interval"]
 
@@ -605,6 +639,13 @@ def main(config_path: str, ssl_backbone_path: str | None,
         print(f"  Warmup epochs: {train_cfg.get('warmup_epochs', 0)}")
         print(f"  Output: {output_dir}")
         print(f"  W&B run: {final_run_name}")
+        if distributed:
+            ddp_fields = {
+                k: train_config_kwargs[k]
+                for k in ddp_optional_kwargs
+                if k in train_config_kwargs
+            }
+            print(f"  DDP TrainConfig fields: {ddp_fields}")
         if pretrain_weights_path:
             print(f"  Pretrain weights: {pretrain_weights_path}")
             print(f"  Skip best epochs: {train_config.skip_best_epochs}")
@@ -757,6 +798,11 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "trainer_devices": str(trainer_devices),
             "trainer_strategy": str(trainer_strategy),
             "world_size": world_size,
+            "ddp_train_config_fields": {
+                k: train_config_kwargs[k]
+                for k in ddp_optional_kwargs
+                if k in train_config_kwargs
+            },
             "num_workers": train_cfg.get("num_workers", 4),
             "rsna_eval_interval": rsna_interval,
             "eval_interval": train_cfg.get("eval_interval"),

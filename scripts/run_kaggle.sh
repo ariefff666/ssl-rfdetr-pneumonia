@@ -17,7 +17,9 @@
 # Usage:
 #   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
 #   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl      # Run only one backbone mode: ssl, baseline, supervised, or all
 #   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test, no Lightning val
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --epochs 2  # DDP + RF-DETR val per epoch
 #   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-eval-after --epochs 2  # DDP train + standalone eval
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
@@ -34,10 +36,12 @@ if [ "$#" -gt 0 ]; then
 fi
 RUN_SSL_PRETRAIN=0
 RUN_DDP=0
+RUN_DDP_VALIDATE=0
 RUN_DDP_EVAL_AFTER=0
 RUN_DDP_RSNA=0
 DDP_VAL_FRACTION=""
 OVERRIDE_EPOCHS=""
+RUN_MODE="all"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --ssl)
@@ -47,8 +51,7 @@ while [ "$#" -gt 0 ]; do
             RUN_DDP=1
             ;;
         --ddp-validate)
-            RUN_DDP_EVAL_AFTER=1
-            echo "WARNING: --ddp-validate maps to DDP train-only + standalone evaluation because Lightning DDP validation hangs on Kaggle."
+            RUN_DDP_VALIDATE=1
             ;;
         --ddp-eval-after)
             RUN_DDP_EVAL_AFTER=1
@@ -71,6 +74,21 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             OVERRIDE_EPOCHS="$1"
+            ;;
+        --mode)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --mode"
+                exit 1
+            fi
+            RUN_MODE="$1"
+            case "$RUN_MODE" in
+                all|ssl|baseline|supervised) ;;
+                *)
+                    echo "Invalid --mode: ${RUN_MODE}. Use all, ssl, baseline, or supervised."
+                    exit 1
+                    ;;
+            esac
             ;;
         *)
             echo "Unknown option: $1"
@@ -118,18 +136,34 @@ if [ "$RUN_DDP" -eq 1 ]; then
     TRAIN_LAUNCH=(torchrun --nproc_per_node="${TOTAL_GPUS}" --master_port=29501 -m src.train_rfdetr)
     TRAIN_EXTRA_ARGS=(
         --ddp
-        --devices "${TOTAL_GPUS}"
+        --devices auto
         --strategy ddp_find_unused_parameters_true
         --grad-accum-steps 1
         --num-workers 2
         --checkpoint-interval 1
-    )
-    TRAIN_EXTRA_ARGS+=(
-        --rsna-eval-interval 0
-        --limit-val-batches 0
         --num-sanity-val-steps 0
     )
-    echo "RF-DETR fine-tuning: DDP train-only mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, Lightning validation disabled, grad_accum_steps=1, workers/rank=2)"
+    if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
+        TRAIN_EXTRA_ARGS+=(--eval-interval 1)
+        if [ "$RUN_DDP_RSNA" -eq 0 ]; then
+            TRAIN_EXTRA_ARGS+=(--rsna-eval-interval 0)
+        fi
+        if [ -n "$DDP_VAL_FRACTION" ]; then
+            TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
+        fi
+        echo "RF-DETR fine-tuning: DDP + Lightning validation (${TOTAL_GPUS} GPUs, COCO val per epoch, grad_accum_steps=1, workers/rank=2)"
+        if [ "$RUN_DDP_RSNA" -eq 1 ]; then
+            echo "DDP RSNA callback: enabled (experimental)"
+        else
+            echo "DDP RSNA callback: disabled; use standalone RSNA eval for the key metric"
+        fi
+    else
+        TRAIN_EXTRA_ARGS+=(
+            --rsna-eval-interval 0
+            --limit-val-batches 0
+        )
+        echo "RF-DETR fine-tuning: DDP train-only mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, Lightning validation disabled, grad_accum_steps=1, workers/rank=2)"
+    fi
     if [ "$RUN_DDP_EVAL_AFTER" -eq 1 ]; then
         echo "DDP post-training standalone evaluation: enabled"
     else
@@ -142,6 +176,7 @@ if [ -n "$OVERRIDE_EPOCHS" ]; then
     TRAIN_EXTRA_ARGS+=(--epochs "${OVERRIDE_EPOCHS}")
     echo "RF-DETR epoch override: ${OVERRIDE_EPOCHS}"
 fi
+echo "RF-DETR run mode: ${RUN_MODE}"
 
 # ==============================================================================
 # INPUT PATHS
@@ -169,6 +204,14 @@ if [ -z "$FINAL_BACKBONE" ]; then
     SKIP_SSL=1
 fi
 
+mode_enabled() {
+    local mode="$1"
+    if [ "$mode" = "ssl" ] && [ "$SKIP_SSL" -ne 0 ]; then
+        return 1
+    fi
+    [ "$RUN_MODE" = "all" ] || [ "$RUN_MODE" = "$mode" ]
+}
+
 # --- Output directories ---
 RUN_SUFFIX=""
 if [ "$RUN_DDP" -eq 1 ]; then
@@ -193,7 +236,7 @@ TEMP_CONFIG="/tmp/finetune_frac${FRAC_PCT}.yaml"
 # ==============================================================================
 # PHASE 0 (Optional): SSL Pre-training — Resume to 100 epochs
 # ==============================================================================
-if [ "$RUN_SSL_PRETRAIN" -eq 1 ]; then
+if [ "$RUN_SSL_PRETRAIN" -eq 1 ] && { [ "$RUN_MODE" = "all" ] || [ "$RUN_MODE" = "ssl" ]; }; then
     echo ""
     echo "============================================================"
     echo "PHASE 0: SSL Pre-training (DINOv2 continual, target: 100 epochs)"
@@ -224,6 +267,7 @@ if [ "$RUN_SSL_PRETRAIN" -eq 1 ]; then
     NEW_BACKBONE="/kaggle/working/checkpoints/ssl/backbone_epoch_100.pth"
     if [ -f "$NEW_BACKBONE" ]; then
         FINAL_BACKBONE="$NEW_BACKBONE"
+        SKIP_SSL=0
         echo "=> SSL pre-training complete. Backbone: ${FINAL_BACKBONE}"
     else
         echo "=> WARNING: Expected backbone not found at ${NEW_BACKBONE}"
@@ -276,7 +320,7 @@ fi
 # ==============================================================================
 # PHASE 2A: RF-DETR Fine-tune — SSL backbone
 # ==============================================================================
-if [ "$SKIP_SSL" -eq 0 ]; then
+if mode_enabled ssl; then
     echo ""
     echo "============================================================"
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
@@ -292,31 +336,35 @@ fi
 # ==============================================================================
 # PHASE 2B: RF-DETR Fine-tune — Baseline (original DINOv2)
 # ==============================================================================
-echo ""
-echo "============================================================"
-echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
-echo "============================================================"
+if mode_enabled baseline; then
+    echo ""
+    echo "============================================================"
+    echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
+    echo "============================================================"
 
-"${TRAIN_LAUNCH[@]}" \
-    --config "${TEMP_CONFIG}" \
-    --run-name "${RUN_NAME}" \
-    "${TRAIN_EXTRA_ARGS[@]}"
+    "${TRAIN_LAUNCH[@]}" \
+        --config "${TEMP_CONFIG}" \
+        --run-name "${RUN_NAME}" \
+        "${TRAIN_EXTRA_ARGS[@]}"
+fi
 
 # ==============================================================================
 # PHASE 2C: RF-DETR Fine-tune — ViT Supervised (ImageNet)
 # ==============================================================================
-echo ""
-echo "============================================================"
-echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
-echo "============================================================"
+if mode_enabled supervised; then
+    echo ""
+    echo "============================================================"
+    echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
+    echo "============================================================"
 
-"${TRAIN_LAUNCH[@]}" \
-    --config "${TEMP_CONFIG}" \
-    --supervised-backbone \
-    --run-name "${RUN_NAME}" \
-    "${TRAIN_EXTRA_ARGS[@]}"
+    "${TRAIN_LAUNCH[@]}" \
+        --config "${TEMP_CONFIG}" \
+        --supervised-backbone \
+        --run-name "${RUN_NAME}" \
+        "${TRAIN_EXTRA_ARGS[@]}"
+fi
 
-if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ]; then
+if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_VALIDATE" -eq 0 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ]; then
     echo ""
     echo "============================================================"
     echo "DONE: DDP timing run (${FRAC_PCT}%) - validation/evaluation skipped by design"
@@ -364,6 +412,10 @@ find_best_ckpt() {
 
 for SPLIT in valid test; do
     for MODE in ssl baseline supervised; do
+        if ! mode_enabled "$MODE"; then
+            continue
+        fi
+
         case $MODE in
             ssl)       CKPT_DIR="${SSL_DIR}" ;;
             baseline)  CKPT_DIR="${BASELINE_DIR}" ;;
@@ -398,6 +450,7 @@ python3 -m src.visualize \
     --dataset-dir "${DATASET_DIR}" \
     --ssl-dir "${SSL_DIR}" \
     --baseline-dir "${BASELINE_DIR}" \
+    --eval-dir "${EVAL_DIR}" \
     --output-dir "${VIZ_DIR}" \
     --fraction ${FRAC_PCT} 2>/dev/null || echo "Visualization skipped (script may need update)"
 

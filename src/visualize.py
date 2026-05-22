@@ -43,6 +43,7 @@ GT_COLOR = "#4CAF50"        # Green
 PRED_COLOR = "#F44336"      # Red
 BG_COLOR = "#1a1a2e"        # Dark background
 TEXT_COLOR = "#e0e0e0"
+EVAL_DIR_OVERRIDE: Path | None = None
 
 plt.rcParams.update({
     "figure.facecolor": BG_COLOR,
@@ -58,6 +59,45 @@ plt.rcParams.update({
     "font.family": "sans-serif",
     "font.size": 11,
 })
+
+
+def _find_inference_checkpoint(model_dir: str) -> Path | None:
+    """Find the best available RF-DETR checkpoint for inference/visualization."""
+    run_path = Path(model_dir)
+    for name in [
+        "checkpoint_best_total.pth",
+        "checkpoint_best_ema.pth",
+        "checkpoint_best_regular.pth",
+        "checkpoint.pth",
+        "last.ckpt",
+    ]:
+        candidate = run_path / name
+        if candidate.exists():
+            return candidate
+
+    candidates = []
+    candidates.extend(run_path.glob("checkpoint_*.pth"))
+    candidates.extend(run_path.glob("checkpoint_*.ckpt"))
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+    return None
+
+
+def _metric_spec(ssl_metrics: dict, baseline_metrics: dict) -> tuple[list[str], list[str]]:
+    """Select chart labels based on the metric source."""
+    sources = {
+        ssl_metrics.get("metric_source"),
+        baseline_metrics.get("metric_source"),
+    }
+    if "rsna_standalone" in sources:
+        return ["RSNA positive-only", "RSNA all-image"], ["mAP_50_95", "mAP_50"]
+    return ["mAP@50:95", "mAP@50", "F1", "Precision", "Recall"], [
+        "mAP_50_95",
+        "mAP_50",
+        "F1",
+        "precision",
+        "recall",
+    ]
 
 
 # ============================================================================
@@ -146,17 +186,7 @@ def visualize_detections(dataset_dir: str, model_dir: str, model_name: str,
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    # Find best checkpoint (try ema first, then regular, then last.ckpt)
-    ckpt_ema = Path(model_dir) / "checkpoint_best_ema.pth"
-    ckpt_reg = Path(model_dir) / "checkpoint_best_regular.pth"
-    ckpt_total = Path(model_dir) / "checkpoint_best_total.pth"
-    ckpt_last = Path(model_dir) / "last.ckpt"
-
-    ckpt = None
-    for c in [ckpt_ema, ckpt_reg, ckpt_total, ckpt_last]:
-        if c.exists():
-            ckpt = c
-            break
+    ckpt = _find_inference_checkpoint(model_dir)
 
     if ckpt is None:
         print(f"  [Skip] No checkpoint found in {model_dir}")
@@ -283,24 +313,22 @@ def visualize_side_by_side(dataset_dir: str, ssl_dir: str, baseline_dir: str,
         return
 
     def _load_model(model_dir):
-        for name in ["checkpoint_best_ema.pth", "checkpoint_best_regular.pth",
-                      "checkpoint_best_total.pth", "last.ckpt"]:
-            p = Path(model_dir) / name
-            if not p.exists():
-                continue
-            load_path = str(p)
-            if name.endswith(".ckpt"):
-                raw = torch.load(str(p), map_location="cpu", weights_only=False)
-                if "state_dict" in raw:
-                    sd = {}
-                    for k, v in raw["state_dict"].items():
-                        new_k = k.replace("model.", "", 1) if k.startswith("model.") else k
-                        sd[new_k] = v
-                    tmp = Path(model_dir) / "_temp_sbs.pth"
-                    torch.save({"model": sd}, tmp)
-                    load_path = str(tmp)
-            return RFDETRSmall(pretrain_weights=load_path, num_classes=1)
-        return None
+        p = _find_inference_checkpoint(model_dir)
+        if p is None:
+            return None
+
+        load_path = str(p)
+        if str(p).endswith(".ckpt"):
+            raw = torch.load(str(p), map_location="cpu", weights_only=False)
+            if "state_dict" in raw:
+                sd = {}
+                for k, v in raw["state_dict"].items():
+                    new_k = k.replace("model.", "", 1) if k.startswith("model.") else k
+                    sd[new_k] = v
+                tmp = Path(model_dir) / "_temp_sbs.pth"
+                torch.save({"model": sd}, tmp)
+                load_path = str(tmp)
+        return RFDETRSmall(pretrain_weights=load_path, num_classes=1)
 
     ssl_model = _load_model(ssl_dir)
     base_model = _load_model(baseline_dir)
@@ -402,8 +430,7 @@ def visualize_comparison(ssl_dir: str, baseline_dir: str, fraction: int,
         print("  [Skip] Could not extract metrics for comparison")
         return
 
-    metric_names = ["mAP@50:95", "mAP@50", "F1", "Precision", "Recall"]
-    metric_keys = ["mAP_50_95", "mAP_50", "F1", "precision", "recall"]
+    metric_names, metric_keys = _metric_spec(ssl_metrics, baseline_metrics)
 
     ssl_vals = [ssl_metrics.get(k, 0) for k in metric_keys]
     base_vals = [baseline_metrics.get(k, 0) for k in metric_keys]
@@ -557,13 +584,15 @@ def _extract_best_metrics(run_dir: str) -> dict | None:
     if csv_path:
         try:
             import csv
-            best = {"mAP_50_95": 0}
+            best = None
             with open(csv_path) as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     try:
+                        if not row.get("val/mAP_50_95"):
+                            continue
                         mAP = float(row.get("val/mAP_50_95", 0) or 0)
-                        if mAP > best["mAP_50_95"]:
+                        if best is None or mAP >= best["mAP_50_95"]:
                             best = {
                                 "mAP_50_95": mAP,
                                 "mAP_50": float(row.get("val/mAP_50", 0) or 0),
@@ -573,10 +602,41 @@ def _extract_best_metrics(run_dir: str) -> dict | None:
                             }
                     except (ValueError, KeyError):
                         continue
-            if best["mAP_50_95"] > 0:
+            if best is not None:
                 return best
         except Exception:
             pass
+
+    if EVAL_DIR_OVERRIDE is not None:
+        mode = None
+        run_name = run_path.name.lower()
+        if "ssl" in run_name:
+            mode = "ssl"
+        elif "baseline" in run_name:
+            mode = "baseline"
+        elif "supervised" in run_name:
+            mode = "supervised"
+
+        if mode is not None:
+            rsna_path = EVAL_DIR_OVERRIDE / f"rsna_{mode}_valid.json"
+            if rsna_path.exists():
+                try:
+                    with open(rsna_path) as f:
+                        data = json.load(f)
+                    summary = data.get("summary", data)
+                    pos_summary = data.get("positive_best", {}).get("summary", summary)
+                    return {
+                        "mAP_50_95": float(pos_summary.get("rsna_score_pos", 0) or 0),
+                        "mAP_50": float(summary.get("rsna_score", 0) or 0),
+                        "F1": 0.0,
+                        "precision": 0.0,
+                        "recall": 0.0,
+                        "metric_source": "rsna_standalone",
+                        "best_conf": float(summary.get("best_conf_threshold", 0) or 0),
+                        "best_conf_pos": float(pos_summary.get("best_conf_threshold", 0) or 0),
+                    }
+                except Exception:
+                    pass
 
     # Try eval_results.json as fallback
     for fname in ["eval_results.json", "metrics.json"]:
@@ -621,9 +681,8 @@ def print_summary_table(ssl_dir: str, baseline_dir: str, fraction: int,
     lines = [header]
 
     if ssl_m and base_m:
-        for name, key in [("mAP@50:95", "mAP_50_95"), ("mAP@50", "mAP_50"),
-                          ("F1-Score", "F1"), ("Precision", "precision"),
-                          ("Recall", "recall")]:
+        metric_names, metric_keys = _metric_spec(ssl_m, base_m)
+        for name, key in zip(metric_names, metric_keys):
             s = ssl_m.get(key, 0)
             b = base_m.get(key, 0)
             diff = s - b
@@ -721,8 +780,7 @@ def visualize_radar_chart(ssl_dir: str, baseline_dir: str, fraction: int,
         print("  [Skip] Metrics not available for radar chart")
         return
 
-    categories = ["mAP@50:95", "mAP@50", "F1", "Precision", "Recall"]
-    keys = ["mAP_50_95", "mAP_50", "F1", "precision", "recall"]
+    categories, keys = _metric_spec(ssl_m, base_m)
 
     ssl_vals = [ssl_m.get(k, 0) for k in keys]
     base_vals = [base_m.get(k, 0) for k in keys]
@@ -768,8 +826,7 @@ def visualize_improvement(ssl_dir: str, baseline_dir: str, fraction: int,
         print("  [Skip] Metrics not available for improvement chart")
         return
 
-    names = ["mAP@50:95", "mAP@50", "F1", "Precision", "Recall"]
-    keys = ["mAP_50_95", "mAP_50", "F1", "precision", "recall"]
+    names, keys = _metric_spec(ssl_m, base_m)
 
     deltas = []
     pcts = []
@@ -865,14 +922,20 @@ def visualize_cross_fraction(output_dir: str) -> None:
 # Main
 # ============================================================================
 def main():
+    global EVAL_DIR_OVERRIDE
+
     parser = argparse.ArgumentParser(description="Thesis Visualization Suite")
     parser.add_argument("--dataset-dir", type=str, required=True)
     parser.add_argument("--ssl-dir", type=str, required=True)
     parser.add_argument("--baseline-dir", type=str, required=True)
+    parser.add_argument("--eval-dir", type=str, default=None,
+                        help="Optional standalone RSNA evaluation directory.")
     parser.add_argument("--output-dir", type=str, default="/kaggle/working/visualizations")
     parser.add_argument("--fraction", type=int, required=True,
                         help="Data fraction percentage (10, 25, 50, 100)")
     args = parser.parse_args()
+    if args.eval_dir:
+        EVAL_DIR_OVERRIDE = Path(args.eval_dir)
 
     # Verify dataset path exists
     ds = Path(args.dataset_dir)
@@ -927,4 +990,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
