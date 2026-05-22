@@ -18,6 +18,7 @@
 #   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
 #   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
 #   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test
+#   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-validate --epochs 2  # DDP with validation
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
 # Background:
@@ -33,6 +34,8 @@ if [ "$#" -gt 0 ]; then
 fi
 RUN_SSL_PRETRAIN=0
 RUN_DDP=0
+RUN_DDP_VALIDATE=0
+DDP_VAL_FRACTION=""
 OVERRIDE_EPOCHS=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -41,6 +44,17 @@ while [ "$#" -gt 0 ]; do
             ;;
         --ddp)
             RUN_DDP=1
+            ;;
+        --ddp-validate)
+            RUN_DDP_VALIDATE=1
+            ;;
+        --val-fraction)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --val-fraction"
+                exit 1
+            fi
+            DDP_VAL_FRACTION="$1"
             ;;
         --epochs)
             shift
@@ -99,11 +113,23 @@ if [ "$RUN_DDP" -eq 1 ]; then
         --strategy ddp_find_unused_parameters_true
         --grad-accum-steps 1
         --num-workers 2
-        --rsna-eval-interval 0
-        --limit-val-batches 0
-        --num-sanity-val-steps 0
     )
-    echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, validation disabled, grad_accum_steps=1, workers/rank=2)"
+    if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
+        TRAIN_EXTRA_ARGS+=(--num-sanity-val-steps 0)
+        if [ -n "$DDP_VAL_FRACTION" ]; then
+            TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
+            echo "RF-DETR fine-tuning: DDP validation mode (${TOTAL_GPUS} GPUs, val fraction=${DDP_VAL_FRACTION}, find_unused_parameters=true)"
+        else
+            echo "RF-DETR fine-tuning: DDP validation mode (${TOTAL_GPUS} GPUs, full validation, find_unused_parameters=true)"
+        fi
+    else
+        TRAIN_EXTRA_ARGS+=(
+            --rsna-eval-interval 0
+            --limit-val-batches 0
+            --num-sanity-val-steps 0
+        )
+        echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, validation disabled, grad_accum_steps=1, workers/rank=2)"
+    fi
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
 fi
