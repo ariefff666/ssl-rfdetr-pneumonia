@@ -18,7 +18,7 @@
 #   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
 #   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
 #   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test
-#   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-validate --val-fraction 0.25 --epochs 2  # DDP COCO validation smoke
+#   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-eval-after --epochs 2  # DDP train + standalone eval
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
 # Background:
@@ -35,6 +35,7 @@ fi
 RUN_SSL_PRETRAIN=0
 RUN_DDP=0
 RUN_DDP_VALIDATE=0
+RUN_DDP_EVAL_AFTER=0
 RUN_DDP_RSNA=0
 DDP_VAL_FRACTION=""
 OVERRIDE_EPOCHS=""
@@ -47,7 +48,12 @@ while [ "$#" -gt 0 ]; do
             RUN_DDP=1
             ;;
         --ddp-validate)
-            RUN_DDP_VALIDATE=1
+            RUN_DDP_VALIDATE=0
+            RUN_DDP_EVAL_AFTER=1
+            echo "WARNING: --ddp-validate is disabled because Lightning DDP validation hangs on Kaggle. Using DDP train-only + standalone evaluation instead."
+            ;;
+        --ddp-eval-after)
+            RUN_DDP_EVAL_AFTER=1
             ;;
         --ddp-rsna)
             RUN_DDP_RSNA=1
@@ -109,7 +115,7 @@ fi
 
 TRAIN_LAUNCH=(python3 -m src.train_rfdetr)
 TRAIN_EXTRA_ARGS=()
-if [ "$RUN_DDP" -eq 1 ]; then
+if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ]; then
     export OMP_NUM_THREADS=1
     TRAIN_LAUNCH=(torchrun --nproc_per_node="${TOTAL_GPUS}" --master_port=29501 -m src.train_rfdetr)
     TRAIN_EXTRA_ARGS=(
@@ -117,25 +123,16 @@ if [ "$RUN_DDP" -eq 1 ]; then
         --strategy ddp_find_unused_parameters_true
         --grad-accum-steps 1
         --num-workers 2
+        --checkpoint-interval 1
     )
-    if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
-        TRAIN_EXTRA_ARGS+=(--num-sanity-val-steps 0)
-        if [ "$RUN_DDP_RSNA" -eq 0 ]; then
-            TRAIN_EXTRA_ARGS+=(--rsna-eval-interval 0)
-        fi
-        if [ -n "$DDP_VAL_FRACTION" ]; then
-            TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
-            echo "RF-DETR fine-tuning: DDP validation mode (${TOTAL_GPUS} GPUs, val fraction=${DDP_VAL_FRACTION}, RSNA=$RUN_DDP_RSNA, find_unused_parameters=true)"
-        else
-            echo "RF-DETR fine-tuning: DDP validation mode (${TOTAL_GPUS} GPUs, full validation, RSNA=$RUN_DDP_RSNA, find_unused_parameters=true)"
-        fi
-    else
-        TRAIN_EXTRA_ARGS+=(
-            --rsna-eval-interval 0
-            --limit-val-batches 0
-            --num-sanity-val-steps 0
-        )
-        echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, validation disabled, grad_accum_steps=1, workers/rank=2)"
+    TRAIN_EXTRA_ARGS+=(
+        --rsna-eval-interval 0
+        --limit-val-batches 0
+        --num-sanity-val-steps 0
+    )
+    echo "RF-DETR fine-tuning: DDP train-only mode (${TOTAL_GPUS} GPUs, find_unused_parameters=true, validation disabled, grad_accum_steps=1, workers/rank=2)"
+    if [ "$RUN_DDP_EVAL_AFTER" -eq 1 ]; then
+        echo "DDP post-training standalone evaluation: enabled"
     fi
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
@@ -347,12 +344,18 @@ mkdir -p "${EVAL_DIR}"
 # Find best checkpoint
 find_best_ckpt() {
     local dir="$1"
-    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth; do
+    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth checkpoint.pth; do
         if [ -f "${dir}/${name}" ]; then
             echo "${dir}/${name}"
             return
         fi
     done
+
+    local latest
+    latest=$(ls -1t "${dir}"/checkpoint_*.pth 2>/dev/null | head -n 1 || true)
+    if [ -n "${latest}" ]; then
+        echo "${latest}"
+    fi
 }
 
 for SPLIT in valid test; do

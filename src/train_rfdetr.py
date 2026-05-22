@@ -413,6 +413,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
          batch_size: int | None = None,
          grad_accum_steps: int | None = None,
          num_workers: int | None = None,
+         checkpoint_interval: int | None = None,
          rsna_eval_interval: int | None = None,
          eval_interval: int | None = None,
          num_sanity_val_steps: int | None = None,
@@ -432,6 +433,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
         train_cfg["grad_accum_steps"] = grad_accum_steps
     if num_workers is not None:
         train_cfg["num_workers"] = num_workers
+    if checkpoint_interval is not None:
+        train_cfg["checkpoint_interval"] = checkpoint_interval
     if eval_interval is not None:
         train_cfg["eval_interval"] = eval_interval
     if rsna_eval_interval is not None:
@@ -530,7 +533,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
         "lr_encoder": train_cfg.get("lr_encoder", 5e-5),
         "weight_decay": train_cfg.get("weight_decay", 1e-4),
         "use_ema": True,
-        "checkpoint_interval": 10,
+        "checkpoint_interval": train_cfg.get("checkpoint_interval", 10),
         "num_workers": train_cfg.get("num_workers", 4),
         "pin_memory": True,
         "persistent_workers": True,
@@ -774,6 +777,8 @@ if __name__ == "__main__":
                         help="Override TrainConfig grad_accum_steps.")
     parser.add_argument("--num-workers", type=int, default=None,
                         help="Override DataLoader workers per rank.")
+    parser.add_argument("--checkpoint-interval", type=int, default=None,
+                        help="Override RF-DETR checkpoint interval in epochs.")
     parser.add_argument("--rsna-eval-interval", type=int, default=None,
                         help="RSNA callback interval; set 0 to disable for speed tests.")
     parser.add_argument("--eval-interval", type=int, default=None,
@@ -797,6 +802,7 @@ if __name__ == "__main__":
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
         num_workers=args.num_workers,
+        checkpoint_interval=args.checkpoint_interval,
         rsna_eval_interval=args.rsna_eval_interval,
         eval_interval=args.eval_interval,
         num_sanity_val_steps=args.num_sanity_val_steps,
