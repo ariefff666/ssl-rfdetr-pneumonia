@@ -30,10 +30,20 @@ def extract_per_image_results(raw: dict, positive_only: bool = False) -> dict:
 
     New format:
         {"summary": {...}, "per_image": {"1": {"rsna_score": ...}}}
+        {"positive_best": {"per_image": {"1": {"rsna_score": ...}}}}
     Old format:
         {"1": {"rsna_score": ...}}
     """
-    if "per_image" in raw and isinstance(raw["per_image"], dict):
+    if (
+        positive_only
+        and "positive_best" in raw
+        and isinstance(raw["positive_best"], dict)
+        and isinstance(raw["positive_best"].get("per_image"), dict)
+    ):
+        per_image = raw["positive_best"]["per_image"]
+    elif positive_only and isinstance(raw.get("per_image_pos_best"), dict):
+        per_image = raw["per_image_pos_best"]
+    elif "per_image" in raw and isinstance(raw["per_image"], dict):
         per_image = raw["per_image"]
     else:
         per_image = raw

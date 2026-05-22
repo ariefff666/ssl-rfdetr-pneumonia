@@ -11,12 +11,14 @@
 #   3. RSNA Standalone Evaluation (valid + test)
 #   4. Visualizations
 #
-# IMPORTANT: Do NOT use torchrun for RF-DETR fine-tuning in this pipeline.
-#            Fine-tuning runs single GPU via Custom PTL API; SSL still uses torchrun.
+# IMPORTANT: RF-DETR fine-tuning defaults to stable single GPU via Custom PTL API.
+#            Use --ddp only for controlled timing tests after the single-GPU baseline.
 #
 # Usage:
-#   bash scripts/run_kaggle.sh 0.1           # Fine-tune only (10%)
-#   bash scripts/run_kaggle.sh 0.1 --ssl     # Include SSL pre-training
+#   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
+#   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
+#   bash scripts/run_kaggle.sh 0.1 --ddp           # RF-DETR fine-tuning with torchrun DDP
+#   bash scripts/run_kaggle.sh 0.1 --ssl --ddp     # SSL + RF-DETR DDP
 #
 # Background:
 #   nohup bash scripts/run_kaggle.sh 0.1 > /kaggle/working/pipeline.log 2>&1 &
@@ -26,10 +28,26 @@ set -e
 
 # --- Parse arguments ---
 FRACTION="${1:-0.1}"
-RUN_SSL_PRETRAIN=0
-if [ "${2}" = "--ssl" ]; then
-    RUN_SSL_PRETRAIN=1
+if [ "$#" -gt 0 ]; then
+    shift
 fi
+RUN_SSL_PRETRAIN=0
+RUN_DDP=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --ssl)
+            RUN_SSL_PRETRAIN=1
+            ;;
+        --ddp)
+            RUN_DDP=1
+            ;;
+        *)
+            echo "Unknown option: $1"
+            exit 1
+            ;;
+    esac
+    shift
+done
 
 FRAC_PCT=$(python3 -c "print(int(float('${FRACTION}') * 100))")
 echo "============================================================"
@@ -39,6 +57,8 @@ echo "============================================================"
 # --- NCCL Fix for Kaggle ---
 export NCCL_P2P_DISABLE=1
 export NCCL_IB_DISABLE=1
+export NCCL_ASYNC_ERROR_HANDLING=1
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 
 # --- Clean up stale torchrun env vars to prevent conflicts ---
 unset RANK LOCAL_RANK WORLD_SIZE MASTER_ADDR MASTER_PORT GROUP_RANK LOCAL_WORLD_SIZE
@@ -55,7 +75,21 @@ touch src/__init__.py src/data/__init__.py src/models/__init__.py src/utils/__in
 # --- GPU Detection ---
 TOTAL_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count())")
 echo "Detected ${TOTAL_GPUS} GPU(s)"
-echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
+if [ "$RUN_DDP" -eq 1 ] && [ "${TOTAL_GPUS}" -le 1 ]; then
+    echo "WARNING: --ddp requested but only ${TOTAL_GPUS} GPU found; falling back to single GPU."
+    RUN_DDP=0
+fi
+
+TRAIN_LAUNCH=(python3 -m src.train_rfdetr)
+TRAIN_EXTRA_ARGS=()
+if [ "$RUN_DDP" -eq 1 ]; then
+    export OMP_NUM_THREADS=1
+    TRAIN_LAUNCH=(torchrun --nproc_per_node="${TOTAL_GPUS}" --master_port=29501 -m src.train_rfdetr)
+    TRAIN_EXTRA_ARGS=(--ddp --strategy ddp --grad-accum-steps 1 --num-workers 2)
+    echo "RF-DETR fine-tuning: DDP enabled (${TOTAL_GPUS} GPUs, devices=auto, grad_accum_steps=1, workers/rank=2)"
+else
+    echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
+fi
 
 # ==============================================================================
 # INPUT PATHS
@@ -84,7 +118,12 @@ if [ -z "$FINAL_BACKBONE" ]; then
 fi
 
 # --- Output directories ---
-RUN_NAME="rfdetr-frac${FRAC_PCT}"
+RUN_SUFFIX=""
+if [ "$RUN_DDP" -eq 1 ]; then
+    RUN_SUFFIX="-ddp"
+fi
+
+RUN_NAME="rfdetr-frac${FRAC_PCT}${RUN_SUFFIX}"
 SSL_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-ssl"
 BASELINE_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-baseline"
 SUPERVISED_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-supervised"
@@ -191,11 +230,11 @@ if [ "$SKIP_SSL" -eq 0 ]; then
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
-    # RF-DETR fine-tuning is single-process; just run python3
-    python3 -m src.train_rfdetr \
+    "${TRAIN_LAUNCH[@]}" \
         --config "${TEMP_CONFIG}" \
         --ssl-backbone "${FINAL_BACKBONE}" \
-        --run-name "${RUN_NAME}"
+        --run-name "${RUN_NAME}" \
+        "${TRAIN_EXTRA_ARGS[@]}"
 fi
 
 # ==============================================================================
@@ -206,9 +245,10 @@ echo "============================================================"
 echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
 echo "============================================================"
 
-python3 -m src.train_rfdetr \
+"${TRAIN_LAUNCH[@]}" \
     --config "${TEMP_CONFIG}" \
-    --run-name "${RUN_NAME}"
+    --run-name "${RUN_NAME}" \
+    "${TRAIN_EXTRA_ARGS[@]}"
 
 # ==============================================================================
 # PHASE 2C: RF-DETR Fine-tune — ViT Supervised (ImageNet)
@@ -218,10 +258,11 @@ echo "============================================================"
 echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
 echo "============================================================"
 
-python3 -m src.train_rfdetr \
+"${TRAIN_LAUNCH[@]}" \
     --config "${TEMP_CONFIG}" \
     --supervised-backbone \
-    --run-name "${RUN_NAME}"
+    --run-name "${RUN_NAME}" \
+    "${TRAIN_EXTRA_ARGS[@]}"
 
 # ==============================================================================
 # PHASE 3: RSNA Standalone Evaluation (valid + test splits)
@@ -231,7 +272,7 @@ echo "============================================================"
 echo "PHASE 3: RSNA Standalone Evaluation (${FRAC_PCT}%)"
 echo "============================================================"
 
-EVAL_DIR="/kaggle/working/evaluations/frac${FRAC_PCT}"
+EVAL_DIR="/kaggle/working/evaluations/frac${FRAC_PCT}${RUN_SUFFIX}"
 mkdir -p "${EVAL_DIR}"
 
 # Find best checkpoint
@@ -261,7 +302,7 @@ for SPLIT in valid test; do
                 --dataset-dir "${DATASET_DIR}" \
                 --split "${SPLIT}" \
                 --box-resize-factor 0.875 \
-                --model-name "${MODE}_frac${FRAC_PCT}" \
+                --model-name "${MODE}_frac${FRAC_PCT}${RUN_SUFFIX}" \
                 --output "${EVAL_DIR}/rsna_${MODE}_${SPLIT}.json"
         fi
     done
@@ -275,7 +316,7 @@ echo "============================================================"
 echo "PHASE 4: Generating Visualizations (${FRAC_PCT}%)"
 echo "============================================================"
 
-VIZ_DIR="/kaggle/working/visualizations/frac${FRAC_PCT}"
+VIZ_DIR="/kaggle/working/visualizations/frac${FRAC_PCT}${RUN_SUFFIX}"
 
 python3 -m src.visualize \
     --dataset-dir "${DATASET_DIR}" \

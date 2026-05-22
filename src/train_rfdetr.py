@@ -26,6 +26,12 @@ Usage:
         --config configs/finetune_rfdetr.yaml \\
         --supervised-backbone \\
         --run-name rfdetr-supervised
+
+    # DDP timing run (launch through torchrun)
+    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+        --config configs/finetune_rfdetr.yaml \\
+        --run-name rfdetr-baseline-ddp \\
+        --ddp --strategy ddp --grad-accum-steps 1 --num-workers 2
 """
 
 import argparse
@@ -53,6 +59,40 @@ def load_config(config_path: str) -> dict:
     """Load YAML configuration."""
     with open(config_path, "r") as f:
         return yaml.safe_load(f)
+
+
+def _env_rank() -> int:
+    """Return torchrun rank if present; otherwise single-process rank 0."""
+    return int(os.environ.get("RANK", "0"))
+
+
+def _env_world_size() -> int:
+    """Return torchrun world size if present; otherwise 1."""
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def _is_rank_zero() -> bool:
+    return _env_rank() == 0
+
+
+def _wait_for_path(path: Path, timeout_sec: int = 1800) -> None:
+    """Wait for rank 0 to create a file needed by all DDP ranks."""
+    start = time.time()
+    while not path.exists():
+        if time.time() - start > timeout_sec:
+            raise TimeoutError(f"Timed out waiting for file: {path}")
+        time.sleep(2)
+
+
+def _parse_devices_arg(devices: str | int | None) -> str | int:
+    if devices is None:
+        return 1
+    if isinstance(devices, int):
+        return devices
+    devices = str(devices)
+    if devices.isdigit():
+        return int(devices)
+    return devices
 
 
 def get_model_config_class(variant: str):
@@ -364,9 +404,35 @@ def save_pretrain_weights(model, output_path: str) -> str | None:
 
 def main(config_path: str, ssl_backbone_path: str | None,
          supervised_backbone: bool, run_name: str | None,
-         resume_from: str | None = None) -> None:
+         resume_from: str | None = None,
+         ddp: bool = False,
+         devices: str | int | None = None,
+         strategy: str = "auto",
+         epochs: int | None = None,
+         batch_size: int | None = None,
+         grad_accum_steps: int | None = None,
+         num_workers: int | None = None,
+         rsna_eval_interval: int | None = None,
+         eval_interval: int | None = None) -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
+    rank = _env_rank()
+    world_size = _env_world_size()
+    distributed = ddp or world_size > 1 or strategy.startswith("ddp")
+
+    train_cfg = cfg["training"]
+    if epochs is not None:
+        train_cfg["epochs"] = epochs
+    if batch_size is not None:
+        train_cfg["batch_size"] = batch_size
+    if grad_accum_steps is not None:
+        train_cfg["grad_accum_steps"] = grad_accum_steps
+    if num_workers is not None:
+        train_cfg["num_workers"] = num_workers
+    if eval_interval is not None:
+        train_cfg["eval_interval"] = eval_interval
+    if rsna_eval_interval is not None:
+        train_cfg["rsna_eval_interval"] = rsna_eval_interval
 
     # Determine backbone mode
     if ssl_backbone_path:
@@ -379,30 +445,35 @@ def main(config_path: str, ssl_backbone_path: str | None,
         mode_str = "BASELINE (original DINOv2)"
         mode_suffix = "-baseline"
 
-    print("=" * 70)
-    print(f"RF-DETR Fine-Tuning — {mode_str}")
-    print("=" * 70)
+    if _is_rank_zero():
+        print("=" * 70)
+        print(f"RF-DETR Fine-Tuning — {mode_str}")
+        print("=" * 70)
 
     # ── Dataset Preparation ──────────────────────────────────────────────
     # NOTE: dataset_dir from config already includes fraction suffix
     # (set by run_kaggle.sh temp config). Do NOT append _frac again.
-    # NOTE: This script intentionally runs as a single process / single GPU.
-    # Do not launch RF-DETR fine-tuning with torchrun in the Kaggle pipeline.
+    # DDP is optional. Rank 0 prepares shared artifacts; other ranks wait for them.
     dataset_dir = cfg["data"]["dataset_dir"]
     data_fraction = cfg["data"].get("data_fraction", 1.0)
 
     coco_train_ann = Path(dataset_dir) / "train" / "_annotations.coco.json"
     if not coco_train_ann.exists():
-        print(f"\nCOCO dataset not found. Running data preparation (fraction={data_fraction})...")
-        from src.data.prepare_coco import main as prepare_main
-        prepare_main(config_path, data_fraction_override=data_fraction,
-                     output_dir_override=dataset_dir)
+        if _is_rank_zero():
+            print(f"\nCOCO dataset not found. Running data preparation (fraction={data_fraction})...")
+            from src.data.prepare_coco import main as prepare_main
+            prepare_main(config_path, data_fraction_override=data_fraction,
+                         output_dir_override=dataset_dir)
+        else:
+            print(f"[Rank {rank}] Waiting for rank 0 to prepare COCO dataset...")
+        if distributed:
+            _wait_for_path(coco_train_ann)
     else:
-        print(f"\nCOCO dataset found at: {dataset_dir}")
+        if _is_rank_zero():
+            print(f"\nCOCO dataset found at: {dataset_dir}")
 
     # ── Model + Backbone Injection ───────────────────────────────────────
     model_cfg = cfg["model"]
-    train_cfg = cfg["training"]
     ckpt_cfg = cfg["checkpoint"]
     log_cfg = cfg["logging"]
 
@@ -417,18 +488,23 @@ def main(config_path: str, ssl_backbone_path: str | None,
     resume_path = resume_from or train_cfg.get("resume_from")
 
     if ssl_backbone_path or supervised_backbone:
-        print(f"\nInitializing {model_cfg['variant']} for backbone injection...")
-        model = ModelClass()
+        pretrain_path = output_dir / "rfdetr_injected_backbone.pth"
+        if _is_rank_zero():
+            print(f"\nInitializing {model_cfg['variant']} for backbone injection...")
+            model = ModelClass()
 
-        if ssl_backbone_path:
-            inject_ssl_backbone(model, ssl_backbone_path)
+            if ssl_backbone_path:
+                inject_ssl_backbone(model, ssl_backbone_path)
+            else:
+                inject_supervised_backbone(model)
+
+            pretrain_weights_path = save_pretrain_weights(model, str(pretrain_path))
+            del model
+            torch.cuda.empty_cache()
         else:
-            inject_supervised_backbone(model)
-
-        pretrain_weights_path = str(output_dir / "rfdetr_injected_backbone.pth")
-        pretrain_weights_path = save_pretrain_weights(model, pretrain_weights_path)
-        del model
-        torch.cuda.empty_cache()
+            print(f"[Rank {rank}] Waiting for injected backbone weights from rank 0...")
+            _wait_for_path(pretrain_path)
+            pretrain_weights_path = str(pretrain_path)
 
     # ── Build PTL Components (RF-DETR Custom Training API) ───────────────
     from rfdetr.config import TrainConfig
@@ -452,11 +528,14 @@ def main(config_path: str, ssl_backbone_path: str | None,
         "weight_decay": train_cfg.get("weight_decay", 1e-4),
         "use_ema": True,
         "checkpoint_interval": 10,
-        "num_workers": 4,
+        "num_workers": train_cfg.get("num_workers", 4),
         "pin_memory": True,
         "persistent_workers": True,
         "prefetch_factor": 4,
     }
+
+    if "eval_interval" in train_cfg:
+        train_config_kwargs["eval_interval"] = train_cfg["eval_interval"]
 
     # Scheduler settings
     if "lr_scheduler" in train_cfg:
@@ -491,53 +570,118 @@ def main(config_path: str, ssl_backbone_path: str | None,
 
     train_config = TrainConfig(**train_config_kwargs)
 
-    print(f"\nTraining Configuration:")
-    print(f"  Epochs: {train_config.epochs}")
-    print(f"  Batch size (per GPU): {train_config.batch_size}")
-    print(f"  Grad accum steps: {train_config.grad_accum_steps}")
-    print(f"  LR (decoder): {train_config.lr}")
-    print(f"  LR (encoder): {train_config.lr_encoder}")
-    print(f"  Scheduler: {train_cfg.get('lr_scheduler', 'step')}")
-    print(f"  Warmup epochs: {train_cfg.get('warmup_epochs', 0)}")
-    print(f"  Output: {output_dir}")
-    print(f"  W&B run: {final_run_name}")
-    if pretrain_weights_path:
-        print(f"  Pretrain weights: {pretrain_weights_path}")
-        print(f"  Skip best epochs: {train_config.skip_best_epochs}")
+    if _is_rank_zero():
+        print(f"\nTraining Configuration:")
+        print(f"  Epochs: {train_config.epochs}")
+        print(f"  Batch size (per GPU): {train_config.batch_size}")
+        print(f"  Grad accum steps: {train_config.grad_accum_steps}")
+        print(f"  LR (decoder): {train_config.lr}")
+        print(f"  LR (encoder): {train_config.lr_encoder}")
+        print(f"  Scheduler: {train_cfg.get('lr_scheduler', 'step')}")
+        print(f"  Warmup epochs: {train_cfg.get('warmup_epochs', 0)}")
+        print(f"  Output: {output_dir}")
+        print(f"  W&B run: {final_run_name}")
+        if pretrain_weights_path:
+            print(f"  Pretrain weights: {pretrain_weights_path}")
+            print(f"  Skip best epochs: {train_config.skip_best_epochs}")
 
     # ── Build PTL Trainer with Custom Callbacks ──────────────────────────
     from rfdetr.training import RFDETRModelModule, RFDETRDataModule, build_trainer
     from src.callbacks.rsna_eval_callback import RSNAEvalCallback
+    from pytorch_lightning import Callback
 
     module = RFDETRModelModule(model_config, train_config)
     datamodule = RFDETRDataModule(model_config, train_config)
 
-    # FINAL: All multi-GPU strategies deadlock on Kaggle T4 with RF-DETR:
-    #   - ddp (torchrun): deadlock ❌
-    #   - ddp (Lightning internal): deadlock ❌
-    #   - ddp_spawn: deadlock ❌
-    #   - dp: removed from Lightning ❌
-    # Solution: single GPU + grad_accum_steps=2 → effective batch size 16
     num_gpus = torch.cuda.device_count()
+    trainer_devices = _parse_devices_arg(devices if devices is not None else ("auto" if distributed else 1))
+    trainer_strategy = strategy
+    if distributed and trainer_strategy == "auto":
+        trainer_strategy = "ddp"
+
     trainer = build_trainer(
         train_config,
         model_config,
-        devices=1,
-        strategy="auto",
+        devices=trainer_devices,
+        strategy=trainer_strategy,
     )
 
-    # Add RSNA evaluation callback
-    rsna_callback = RSNAEvalCallback(
-        dataset_dir=dataset_dir,
-        eval_interval=1,
-        box_resize_factor=0.875,
-    )
-    trainer.callbacks.append(rsna_callback)
+    class EpochTimingCallback(Callback):
+        """Log train/validation wall time so single-GPU vs DDP runs are comparable."""
 
-    eff_bs = train_config.batch_size * train_config.grad_accum_steps
-    print(f"\n  Devices: 1 GPU (of {num_gpus} available — multi-GPU disabled, Kaggle T4 incompatible)")
-    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps})")
-    print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
+        def __init__(self):
+            self._train_start = None
+            self._val_start = None
+
+        def on_train_epoch_start(self, trainer, pl_module):
+            self._train_start = time.perf_counter()
+
+        def on_train_epoch_end(self, trainer, pl_module):
+            if self._train_start is None:
+                return
+            elapsed = time.perf_counter() - self._train_start
+            pl_module.log(
+                "time/train_epoch_sec",
+                elapsed,
+                logger=True,
+                prog_bar=False,
+                rank_zero_only=True,
+            )
+            if trainer.is_global_zero:
+                print(f"[Timing] train epoch {trainer.current_epoch}: {elapsed:.1f}s")
+
+        def on_validation_epoch_start(self, trainer, pl_module):
+            self._val_start = time.perf_counter()
+
+        def on_validation_epoch_end(self, trainer, pl_module):
+            if self._val_start is None:
+                return
+            elapsed = time.perf_counter() - self._val_start
+            pl_module.log(
+                "time/val_epoch_sec",
+                elapsed,
+                logger=True,
+                prog_bar=False,
+                rank_zero_only=True,
+            )
+            if trainer.is_global_zero:
+                print(f"[Timing] validation epoch {trainer.current_epoch}: {elapsed:.1f}s")
+
+    rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
+    if rsna_interval > 0:
+        rsna_callback = RSNAEvalCallback(
+            dataset_dir=dataset_dir,
+            eval_interval=rsna_interval,
+            box_resize_factor=0.875,
+        )
+        trainer.callbacks.append(rsna_callback)
+    trainer.callbacks.append(EpochTimingCallback())
+
+    if distributed and world_size > 1:
+        effective_devices = world_size
+    elif trainer_devices == "auto" and distributed:
+        effective_devices = max(1, num_gpus)
+    elif isinstance(trainer_devices, int):
+        effective_devices = max(1, trainer_devices)
+    else:
+        effective_devices = 1
+
+    eff_bs = train_config.batch_size * train_config.grad_accum_steps * effective_devices
+    if _is_rank_zero():
+        print(f"\n  GPUs visible: {num_gpus}")
+        print(f"  Trainer devices: {trainer_devices}, strategy: {trainer_strategy}")
+        print(f"  Torchrun world size: {world_size}")
+        print(
+            "  Effective batch size: "
+            f"{eff_bs} (batch={train_config.batch_size} x "
+            f"accum={train_config.grad_accum_steps} x devices={effective_devices})"
+        )
+        workers = getattr(train_config, "num_workers", train_cfg.get("num_workers", 4))
+        print(f"  DataLoader workers per rank: {workers}")
+        if rsna_interval > 0:
+            print(f"  RSNA Eval: enabled every {rsna_interval} epoch(s)")
+        else:
+            print("  RSNA Eval: disabled")
 
     # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
@@ -546,8 +690,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
     trainer.fit(module, datamodule, ckpt_path=ckpt_path)
 
     total_time = time.time() - start_time
-    print(f"\nTraining complete in {total_time / 60:.1f} minutes")
-    print(f"Checkpoints saved to: {output_dir}")
+    if trainer.is_global_zero:
+        print(f"\nTraining complete in {total_time / 60:.1f} minutes")
+        print(f"Checkpoints saved to: {output_dir}")
 
     # ── Save Metadata ────────────────────────────────────────────────────
     if trainer.is_global_zero:
@@ -559,6 +704,13 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "batch_size": train_cfg["batch_size"],
             "grad_accum_steps": train_cfg["grad_accum_steps"],
             "effective_batch_size": eff_bs,
+            "distributed": distributed,
+            "trainer_devices": str(trainer_devices),
+            "trainer_strategy": str(trainer_strategy),
+            "world_size": world_size,
+            "num_workers": train_cfg.get("num_workers", 4),
+            "rsna_eval_interval": rsna_interval,
+            "eval_interval": train_cfg.get("eval_interval"),
             "lr": train_cfg.get("learning_rate"),
             "lr_encoder": train_cfg.get("lr_encoder"),
             "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
@@ -585,7 +737,39 @@ if __name__ == "__main__":
                         help="Custom W&B run name (default: from config + mode suffix)")
     parser.add_argument("--resume", type=str, default=None,
                         help="Path to checkpoint to resume training from.")
+    parser.add_argument("--ddp", action="store_true",
+                        help="Enable torchrun/Lightning DDP mode.")
+    parser.add_argument("--devices", type=str, default=None,
+                        help='Trainer devices override, e.g. "1", "2", or "auto".')
+    parser.add_argument("--strategy", type=str, default="auto",
+                        help='Trainer strategy override, e.g. "auto", "ddp", or "ddp_find_unused_parameters_true".')
+    parser.add_argument("--epochs", type=int, default=None,
+                        help="Override TrainConfig epochs for smoke/timing runs.")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="Override TrainConfig batch_size.")
+    parser.add_argument("--grad-accum-steps", type=int, default=None,
+                        help="Override TrainConfig grad_accum_steps.")
+    parser.add_argument("--num-workers", type=int, default=None,
+                        help="Override DataLoader workers per rank.")
+    parser.add_argument("--rsna-eval-interval", type=int, default=None,
+                        help="RSNA callback interval; set 0 to disable for speed tests.")
+    parser.add_argument("--eval-interval", type=int, default=None,
+                        help="RF-DETR COCO evaluation interval override.")
     args = parser.parse_args()
 
-    main(args.config, args.ssl_backbone, args.supervised_backbone,
-         args.run_name, args.resume)
+    main(
+        args.config,
+        args.ssl_backbone,
+        args.supervised_backbone,
+        args.run_name,
+        resume_from=args.resume,
+        ddp=args.ddp,
+        devices=args.devices,
+        strategy=args.strategy,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        num_workers=args.num_workers,
+        rsna_eval_interval=args.rsna_eval_interval,
+        eval_interval=args.eval_interval,
+    )

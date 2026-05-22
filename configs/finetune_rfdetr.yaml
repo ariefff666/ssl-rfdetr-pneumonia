@@ -24,6 +24,9 @@ training:
   epochs: 50
   batch_size: 8                   # Single GPU on Kaggle T4
   grad_accum_steps: 2             # 8 × 2 = 16 effective batch size (single GPU)
+  # For 2-GPU DDP timing: use the script's --ddp mode, which overrides
+  # grad_accum_steps=1 so the effective batch size stays 8 x 1 x 2 = 16.
+  num_workers: 4                  # DDP script uses 2 workers per rank to avoid CPU oversubscription
   learning_rate: 0.0001            # LR for detection head (decoder) - Proposal Tabel III-6
   lr_encoder: 0.00005              # LR for backbone — Proposal Tabel III-6
   weight_decay: 0.0001             # L2 regularization - Proposal Tabel III-6
@@ -31,6 +34,7 @@ training:
   warmup_epochs: 2                 # Gradual warmup - Proposal Tabel III-6
   resume_from: null                # Path to checkpoint.pth to resume training from
   skip_best_epochs: 3              # Applied only when using injected pretrain_weights
+  rsna_eval_interval: 1            # Set to 0 via CLI only for pure speed smoke tests
 
   # Early stopping
   early_stopping: true

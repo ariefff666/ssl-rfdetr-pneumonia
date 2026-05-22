@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import pytorch_lightning as pl
 
 
@@ -106,11 +107,12 @@ class RSNAEvalCallback(pl.Callback):
         self._image_ids = None    # list of all image IDs in val set
         self._val_predictions = []  # collected during validation
 
-    def _load_gt(self, split="valid"):
+    def _load_gt(self, split="valid", verbose=True):
         """Load ground truth from COCO annotations."""
         ann_path = Path(self.dataset_dir) / split / "_annotations.coco.json"
         if not ann_path.exists():
-            print(f"[RSNAEval] WARNING: annotations not found: {ann_path}")
+            if verbose:
+                print(f"[RSNAEval] WARNING: annotations not found: {ann_path}")
             return
 
         with open(ann_path) as f:
@@ -126,12 +128,30 @@ class RSNAEvalCallback(pl.Callback):
         for img_id in self._image_ids:
             self._gt_map.setdefault(img_id, [])
 
-        print(f"[RSNAEval] Loaded GT: {len(self._image_ids)} images, "
-              f"{sum(len(v) for v in self._gt_map.values())} boxes")
+        if verbose:
+            print(f"[RSNAEval] Loaded GT: {len(self._image_ids)} images, "
+                  f"{sum(len(v) for v in self._gt_map.values())} boxes")
+
+    def _gather_predictions(self):
+        """Collect validation predictions from every DDP rank."""
+        if not dist.is_available() or not dist.is_initialized():
+            return self._val_predictions
+
+        gathered = [None for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered, self._val_predictions)
+        if dist.get_rank() != 0:
+            self._val_predictions = []
+            return None
+
+        merged = []
+        for rank_predictions in gathered:
+            if rank_predictions:
+                merged.extend(rank_predictions)
+        return merged
 
     def on_fit_start(self, trainer, pl_module):
         """Load GT annotations once at the start of training."""
-        self._load_gt("valid")
+        self._load_gt("valid", verbose=trainer.is_global_zero)
 
     def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         """Collect predictions from each validation batch."""
@@ -181,24 +201,41 @@ class RSNAEvalCallback(pl.Callback):
 
     def on_validation_epoch_end(self, trainer, pl_module):
         """Compute RSNA metric and log to W&B / TensorBoard."""
-        if self._gt_map is None or not self._val_predictions:
+        if self._gt_map is None:
             return
 
         current_epoch = trainer.current_epoch
         if current_epoch % self.eval_interval != 0:
+            self._val_predictions = []
+            return
+
+        distributed_eval = dist.is_available() and dist.is_initialized()
+        val_predictions = self._gather_predictions()
+        if not trainer.is_global_zero:
+            if distributed_eval:
+                dist.barrier()
+            return
+        if not val_predictions:
+            self._val_predictions = []
+            if distributed_eval:
+                dist.barrier()
             return
 
         # Group predictions by image_id
         pred_by_image = {}
-        for entry in self._val_predictions:
+        for entry in val_predictions:
             img_id = entry["image_id"]
             pred_by_image.setdefault(img_id, []).extend(entry["pred_boxes"])
 
-        # Sweep confidence thresholds
+        # Sweep confidence thresholds. The all-image RSNA score is dominated by
+        # negative images, so positive-only must select its own best threshold.
         best_score = -1
-        best_score_pos = -1  # positive-only (images WITH GT boxes)
+        best_score_pos_at_all_best = -1
         best_ct = 0.3
+        best_score_pos = -1  # positive-only (images WITH GT boxes)
+        best_ct_pos = 0.3
         sweep_results = {}
+        sweep_results_pos = {}
 
         # Identify positive images (have GT boxes)
         pos_image_ids = [iid for iid in self._image_ids if len(self._gt_map.get(iid, [])) > 0]
@@ -218,18 +255,25 @@ class RSNAEvalCallback(pl.Callback):
             score = float(np.mean(per_image_scores)) if per_image_scores else 0.0
             score_pos = float(np.mean(per_image_scores_pos)) if per_image_scores_pos else 0.0
             sweep_results[ct] = score
+            sweep_results_pos[ct] = score_pos
             if score > best_score:
                 best_score = score
-                best_score_pos = score_pos
+                best_score_pos_at_all_best = score_pos
                 best_ct = ct
+            if score_pos > best_score_pos:
+                best_score_pos = score_pos
+                best_ct_pos = ct
 
         # Log metrics — use a SINGLE log call per key to avoid Lightning error
         log_dict = {
             "val/rsna_best_conf": best_ct,
+            "val/rsna_best_conf_pos": best_ct_pos,
             "val/rsna_mAP_pos": best_score_pos,  # positive-only (key metric!)
+            "val/rsna_mAP_pos_at_all_best": best_score_pos_at_all_best,
         }
         for ct_val, ct_score in sweep_results.items():
             log_dict[f"val/rsna_conf_{ct_val:.2f}"] = ct_score
+            log_dict[f"val/rsna_conf_pos_{ct_val:.2f}"] = sweep_results_pos[ct_val]
 
         # Log all non-prog_bar metrics to logger only
         if trainer.logger:
@@ -244,7 +288,9 @@ class RSNAEvalCallback(pl.Callback):
             print(f"[RSNAEval]   ├─ All images (incl. TN):  {best_score:.4f}  "
                   f"({len(self._image_ids)} images: {len(pos_image_ids)} pos + {len(neg_image_ids)} neg)")
             print(f"[RSNAEval]   └─ Positive-only (key):    {best_score_pos:.4f}  "
-                  f"({len(pos_image_ids)} images with GT boxes)")
+                  f"(conf={best_ct_pos:.2f}, {len(pos_image_ids)} images with GT boxes)")
 
         # Clear predictions for next epoch
         self._val_predictions = []
+        if distributed_eval:
+            dist.barrier()

@@ -255,6 +255,9 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
     best_score = -1.0
     best_threshold = 0.3
     best_scored = None
+    best_score_pos = -1.0
+    best_threshold_pos = 0.3
+    best_scored_pos = None
     threshold_sweep = {}
 
     for ct in thresholds_to_try:
@@ -274,19 +277,41 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
             best_score = score
             best_threshold = ct
             best_scored = scored
+        if scored["rsna_score_pos"] > best_score_pos:
+            best_score_pos = scored["rsna_score_pos"]
+            best_threshold_pos = ct
+            best_scored_pos = scored
 
-    if best_scored is None:
+    if best_scored is None or best_scored_pos is None:
         return None
 
     summary = {
         "rsna_score": best_scored["rsna_score"],
-        "rsna_score_pos": best_scored["rsna_score_pos"],
+        "rsna_score_pos": best_scored_pos["rsna_score_pos"],
+        "rsna_score_pos_at_all_best": best_scored["rsna_score_pos"],
         "rsna_score_neg": best_scored["rsna_score_neg"],
         "best_conf_threshold": best_threshold,
+        "best_conf_threshold_pos": best_threshold_pos,
         "num_images": best_scored["num_images"],
         "num_positive_images": best_scored["num_positive_images"],
         "num_negative_images": best_scored["num_negative_images"],
         "split": split,
+    }
+
+    positive_best = {
+        "summary": {
+            "rsna_score": best_scored_pos["rsna_score"],
+            "rsna_score_pos": best_scored_pos["rsna_score_pos"],
+            "rsna_score_neg": best_scored_pos["rsna_score_neg"],
+            "best_conf_threshold": best_threshold_pos,
+            "num_images": best_scored_pos["num_images"],
+            "num_positive_images": best_scored_pos["num_positive_images"],
+            "num_negative_images": best_scored_pos["num_negative_images"],
+            "split": split,
+        },
+        "per_threshold": best_scored_pos["per_threshold"],
+        "per_threshold_pos": best_scored_pos["per_threshold_pos"],
+        "per_image": best_scored_pos["per_image"],
     }
 
     # Keep top-level fields for backward compatibility with older notebooks/scripts.
@@ -297,12 +322,19 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
         "per_threshold_pos": best_scored["per_threshold_pos"],
         "threshold_sweep": threshold_sweep,
         "per_image": best_scored["per_image"],
+        "per_image_pos_best": best_scored_pos["per_image"],
+        "positive_best": positive_best,
     }
 
     print(
         f"\n  Best: conf={best_threshold:.2f} -> "
         f"RSNA={best_scored['rsna_score']:.4f}, "
-        f"positive-only={best_scored['rsna_score_pos']:.4f}"
+        f"positive-at-all-best={best_scored['rsna_score_pos']:.4f}"
+    )
+    print(
+        f"  Best positive-only: conf={best_threshold_pos:.2f} -> "
+        f"positive-only={best_scored_pos['rsna_score_pos']:.4f}, "
+        f"all-images={best_scored_pos['rsna_score']:.4f}"
     )
     return best_results
 
@@ -314,8 +346,11 @@ def print_results(results, model_name="Model"):
     print(f"{'='*60}")
     print(f"  Split: {results['split']} ({results['num_images']} images)")
     print(f"  Best Conf Threshold: {results.get('best_conf_threshold', 'N/A')}")
+    print(f"  Best Positive Conf Threshold: {results.get('best_conf_threshold_pos', 'N/A')}")
     print(f"  RSNA Score (mAP@[.4:.75]): {results['rsna_score']:.4f}")
     print(f"  RSNA Score Positive-only: {results.get('rsna_score_pos', 0.0):.4f}")
+    if "rsna_score_pos_at_all_best" in results:
+        print(f"  Positive-only at all-image threshold: {results['rsna_score_pos_at_all_best']:.4f}")
     print(
         f"  Images: {results.get('num_positive_images', 0)} positive + "
         f"{results.get('num_negative_images', 0)} negative"
@@ -371,6 +406,9 @@ def main():
     results["checkpoint"] = str(args.checkpoint)
     results["summary"]["model_name"] = args.model_name
     results["summary"]["checkpoint"] = str(args.checkpoint)
+    if "positive_best" in results:
+        results["positive_best"]["summary"]["model_name"] = args.model_name
+        results["positive_best"]["summary"]["checkpoint"] = str(args.checkpoint)
 
     print_results(results, args.model_name)
 
