@@ -20,6 +20,7 @@ import copy
 from functools import partial
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -81,6 +82,8 @@ class DINOLoss(nn.Module):
         self.center_momentum = center_momentum
         # Running mean of teacher outputs to prevent collapse
         self.register_buffer("center", torch.zeros(1, out_dim))
+        self.last_teacher_entropy = None
+        self.last_student_entropy = None
 
     def forward(
         self,
@@ -109,6 +112,19 @@ class DINOLoss(nn.Module):
             for s in student_output
         ]
 
+        with torch.no_grad():
+            teacher_entropy = torch.stack([
+                -(p * torch.log(p.clamp_min(1e-8))).sum(dim=-1).mean()
+                for p in teacher_probs
+            ]).mean()
+            student_probs = [log_p.exp() for log_p in student_log_probs]
+            student_entropy = torch.stack([
+                -(p * log_p).sum(dim=-1).mean()
+                for p, log_p in zip(student_probs, student_log_probs)
+            ]).mean()
+            self.last_teacher_entropy = teacher_entropy.detach()
+            self.last_student_entropy = student_entropy.detach()
+
         # Cross-entropy: each teacher view vs each student view (excluding same view)
         total_loss = 0.0
         n_loss_terms = 0
@@ -132,10 +148,20 @@ class DINOLoss(nn.Module):
     @torch.no_grad()
     def _update_center(self, teacher_output: list[torch.Tensor]) -> None:
         """Update the running mean (center) of teacher outputs."""
-        batch_center = torch.cat(teacher_output, dim=0).mean(dim=0, keepdim=True)
-        self.center = self.center * self.center_momentum + batch_center * (
-            1 - self.center_momentum
+        teacher_cat = torch.cat(teacher_output, dim=0)
+        batch_center_sum = teacher_cat.sum(dim=0, keepdim=True)
+        batch_count = torch.tensor(
+            [teacher_cat.shape[0]],
+            dtype=batch_center_sum.dtype,
+            device=batch_center_sum.device,
         )
+
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(batch_center_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(batch_count, op=dist.ReduceOp.SUM)
+
+        batch_center = batch_center_sum / batch_count.clamp_min(1.0)
+        self.center.mul_(self.center_momentum).add_(batch_center, alpha=1 - self.center_momentum)
 
 
 class _HFBackboneWrapper(nn.Module):
@@ -186,6 +212,9 @@ class SSLDINOv2(nn.Module):
         out_dim: int = 65536,
         teacher_momentum: float = 0.996,
         backbone_source: str = "torchhub",
+        teacher_temp: float = 0.04,
+        student_temp: float = 0.1,
+        center_momentum: float = 0.9,
     ):
         super().__init__()
         self.teacher_momentum = teacher_momentum
@@ -278,8 +307,9 @@ class SSLDINOv2(nn.Module):
         # Loss
         self.criterion = DINOLoss(
             out_dim=out_dim,
-            teacher_temp=0.04,
-            student_temp=0.1,
+            teacher_temp=teacher_temp,
+            student_temp=student_temp,
+            center_momentum=center_momentum,
         )
 
         print(f"[SSL] Backbone embed_dim={embed_dim}, projection_dim={projection_dim}")

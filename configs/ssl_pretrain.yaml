@@ -17,6 +17,7 @@ model:
   backbone: "dinov2_vits14_reg"   # ViT-Small with registers (Facebook DINOv2)
   projection_dim: 256             # Projection head output dimension
   hidden_dim: 2048                # Projection head hidden dimension
+  out_dim: 65536                  # Prototype count; initial DINO loss is near ln(out_dim)=11.09
 
   # IMPORTANT: RF-DETR RFDETRSmall uses patch_size=16 internally (HuggingFace DINOv2).
   # For full compatibility when re-training:
@@ -35,7 +36,11 @@ training:
   warmup_epochs: 5
   min_lr: 0.000001
   momentum_teacher: 0.996         # EMA momentum for teacher network
+  teacher_temp: 0.04              # Low temp sharpens teacher targets
+  student_temp: 0.10              # Higher temp softens student distribution
+  center_momentum: 0.9            # DINO center EMA; synchronized across DDP ranks
   gradient_clip_norm: 3.0         # Max gradient norm for clipping
+  ddp_find_unused_parameters: false
 
   # Optimizer
   optimizer: "adamw"

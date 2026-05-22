@@ -413,7 +413,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
          grad_accum_steps: int | None = None,
          num_workers: int | None = None,
          rsna_eval_interval: int | None = None,
-         eval_interval: int | None = None) -> None:
+         eval_interval: int | None = None,
+         num_sanity_val_steps: int | None = None,
+         limit_val_batches: float | None = None) -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
@@ -599,12 +601,16 @@ def main(config_path: str, ssl_backbone_path: str | None,
     if distributed and trainer_strategy == "auto":
         trainer_strategy = "ddp"
 
-    trainer = build_trainer(
-        train_config,
-        model_config,
-        devices=trainer_devices,
-        strategy=trainer_strategy,
-    )
+    trainer_kwargs = {
+        "devices": trainer_devices,
+        "strategy": trainer_strategy,
+    }
+    if num_sanity_val_steps is not None:
+        trainer_kwargs["num_sanity_val_steps"] = num_sanity_val_steps
+    if limit_val_batches is not None:
+        trainer_kwargs["limit_val_batches"] = limit_val_batches
+
+    trainer = build_trainer(train_config, model_config, **trainer_kwargs)
 
     class EpochTimingCallback(Callback):
         """Log train/validation wall time so single-GPU vs DDP runs are comparable."""
@@ -614,11 +620,15 @@ def main(config_path: str, ssl_backbone_path: str | None,
             self._val_start = None
 
         def on_train_epoch_start(self, trainer, pl_module):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             self._train_start = time.perf_counter()
 
         def on_train_epoch_end(self, trainer, pl_module):
             if self._train_start is None:
                 return
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             elapsed = time.perf_counter() - self._train_start
             pl_module.log(
                 "time/train_epoch_sec",
@@ -631,11 +641,15 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 print(f"[Timing] train epoch {trainer.current_epoch}: {elapsed:.1f}s")
 
         def on_validation_epoch_start(self, trainer, pl_module):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             self._val_start = time.perf_counter()
 
         def on_validation_epoch_end(self, trainer, pl_module):
             if self._val_start is None:
                 return
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             elapsed = time.perf_counter() - self._val_start
             pl_module.log(
                 "time/val_epoch_sec",
@@ -671,6 +685,10 @@ def main(config_path: str, ssl_backbone_path: str | None,
         print(f"\n  GPUs visible: {num_gpus}")
         print(f"  Trainer devices: {trainer_devices}, strategy: {trainer_strategy}")
         print(f"  Torchrun world size: {world_size}")
+        if num_sanity_val_steps is not None:
+            print(f"  Sanity validation steps: {num_sanity_val_steps}")
+        if limit_val_batches is not None:
+            print(f"  Validation batches limit: {limit_val_batches}")
         print(
             "  Effective batch size: "
             f"{eff_bs} (batch={train_config.batch_size} x "
@@ -711,6 +729,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "num_workers": train_cfg.get("num_workers", 4),
             "rsna_eval_interval": rsna_interval,
             "eval_interval": train_cfg.get("eval_interval"),
+            "num_sanity_val_steps": num_sanity_val_steps,
+            "limit_val_batches": limit_val_batches,
             "lr": train_cfg.get("learning_rate"),
             "lr_encoder": train_cfg.get("lr_encoder"),
             "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
@@ -755,6 +775,10 @@ if __name__ == "__main__":
                         help="RSNA callback interval; set 0 to disable for speed tests.")
     parser.add_argument("--eval-interval", type=int, default=None,
                         help="RF-DETR COCO evaluation interval override.")
+    parser.add_argument("--num-sanity-val-steps", type=int, default=None,
+                        help="Lightning sanity validation steps override; use 0 for DDP timing tests.")
+    parser.add_argument("--limit-val-batches", type=float, default=None,
+                        help="Lightning validation batch limit; use 0 to skip validation for timing tests.")
     args = parser.parse_args()
 
     main(
@@ -772,4 +796,6 @@ if __name__ == "__main__":
         num_workers=args.num_workers,
         rsna_eval_interval=args.rsna_eval_interval,
         eval_interval=args.eval_interval,
+        num_sanity_val_steps=args.num_sanity_val_steps,
+        limit_val_batches=args.limit_val_batches,
     )

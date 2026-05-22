@@ -17,8 +17,8 @@
 # Usage:
 #   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
 #   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
-#   bash scripts/run_kaggle.sh 0.1 --ddp           # RF-DETR fine-tuning with torchrun DDP
-#   bash scripts/run_kaggle.sh 0.1 --ssl --ddp     # SSL + RF-DETR DDP
+#   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test
+#   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
 # Background:
 #   nohup bash scripts/run_kaggle.sh 0.1 > /kaggle/working/pipeline.log 2>&1 &
@@ -33,6 +33,7 @@ if [ "$#" -gt 0 ]; then
 fi
 RUN_SSL_PRETRAIN=0
 RUN_DDP=0
+OVERRIDE_EPOCHS=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --ssl)
@@ -40,6 +41,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --ddp)
             RUN_DDP=1
+            ;;
+        --epochs)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --epochs"
+                exit 1
+            fi
+            OVERRIDE_EPOCHS="$1"
             ;;
         *)
             echo "Unknown option: $1"
@@ -85,10 +94,22 @@ TRAIN_EXTRA_ARGS=()
 if [ "$RUN_DDP" -eq 1 ]; then
     export OMP_NUM_THREADS=1
     TRAIN_LAUNCH=(torchrun --nproc_per_node="${TOTAL_GPUS}" --master_port=29501 -m src.train_rfdetr)
-    TRAIN_EXTRA_ARGS=(--ddp --strategy ddp --grad-accum-steps 1 --num-workers 2)
-    echo "RF-DETR fine-tuning: DDP enabled (${TOTAL_GPUS} GPUs, devices=auto, grad_accum_steps=1, workers/rank=2)"
+    TRAIN_EXTRA_ARGS=(
+        --ddp
+        --strategy ddp
+        --grad-accum-steps 1
+        --num-workers 2
+        --rsna-eval-interval 0
+        --limit-val-batches 0
+        --num-sanity-val-steps 0
+    )
+    echo "RF-DETR fine-tuning: DDP timing mode (${TOTAL_GPUS} GPUs, validation disabled, grad_accum_steps=1, workers/rank=2)"
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
+fi
+if [ -n "$OVERRIDE_EPOCHS" ]; then
+    TRAIN_EXTRA_ARGS+=(--epochs "${OVERRIDE_EPOCHS}")
+    echo "RF-DETR epoch override: ${OVERRIDE_EPOCHS}"
 fi
 
 # ==============================================================================
@@ -263,6 +284,17 @@ echo "============================================================"
     --supervised-backbone \
     --run-name "${RUN_NAME}" \
     "${TRAIN_EXTRA_ARGS[@]}"
+
+if [ "$RUN_DDP" -eq 1 ]; then
+    echo ""
+    echo "============================================================"
+    echo "DONE: DDP timing run (${FRAC_PCT}%) — validation/evaluation skipped by design"
+    echo "  SSL checkpoints:        ${SSL_DIR}"
+    echo "  Baseline checkpoints:   ${BASELINE_DIR}"
+    echo "  Supervised checkpoints: ${SUPERVISED_DIR}"
+    echo "============================================================"
+    exit 0
+fi
 
 # ==============================================================================
 # PHASE 3: RSNA Standalone Evaluation (valid + test splits)

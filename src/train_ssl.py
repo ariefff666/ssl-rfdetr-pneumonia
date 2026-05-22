@@ -100,6 +100,16 @@ def is_main_process(rank: int) -> bool:
     return rank == 0
 
 
+def distributed_mean(value: torch.Tensor) -> torch.Tensor:
+    """Average a scalar tensor across ranks for consistent DDP logging."""
+    value = value.detach()
+    if dist.is_available() and dist.is_initialized():
+        value = value.clone()
+        dist.all_reduce(value, op=dist.ReduceOp.SUM)
+        value /= dist.get_world_size()
+    return value
+
+
 def main(config_path: str, resume_from: str | None = None) -> None:
     """Main SSL pre-training loop."""
     cfg = load_config(config_path)
@@ -143,6 +153,8 @@ def main(config_path: str, resume_from: str | None = None) -> None:
         print(f"Dataset: {len(dataset)} images")
         print(f"Batches per epoch: {len(dataloader)}")
 
+    train_cfg = cfg["training"]
+
     # -------------------------------------------------------------------------
     # Model
     # -------------------------------------------------------------------------
@@ -150,26 +162,30 @@ def main(config_path: str, resume_from: str | None = None) -> None:
         backbone_name=cfg["model"]["backbone"],
         projection_dim=cfg["model"]["projection_dim"],
         hidden_dim=cfg["model"]["hidden_dim"],
+        out_dim=cfg["model"].get("out_dim", 65536),
         backbone_source=cfg["model"].get("backbone_source", "torchhub"),
+        teacher_temp=train_cfg.get("teacher_temp", 0.04),
+        student_temp=train_cfg.get("student_temp", 0.1),
+        center_momentum=train_cfg.get("center_momentum", 0.9),
     ).to(device)
 
     if world_size > 1:
+        find_unused = train_cfg.get("ddp_find_unused_parameters", False)
         # Only wrap student parts in DDP (teacher is updated via EMA, not gradients)
         model.student_backbone = DDP(
             model.student_backbone, 
             device_ids=[local_rank],
-            find_unused_parameters=True
+            find_unused_parameters=find_unused,
         )
         model.student_head = DDP(
             model.student_head, 
             device_ids=[local_rank],
-            find_unused_parameters=True
+            find_unused_parameters=find_unused,
         )
 
     # -------------------------------------------------------------------------
     # Optimizer & Schedulers
     # -------------------------------------------------------------------------
-    train_cfg = cfg["training"]
     params = list(model.student_backbone.parameters()) + list(model.student_head.parameters())
     optimizer = torch.optim.AdamW(
         params,
@@ -290,17 +306,29 @@ def main(config_path: str, resume_from: str | None = None) -> None:
             model.update_teacher(momentum=momentum_schedule[epoch])
 
             # Track metrics
-            tracker.update("loss", loss.item())
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr_schedule[epoch]:.6f}"})
+            reduced_loss = distributed_mean(loss)
+            tracker.update("loss", reduced_loss.item())
+            progress.set_postfix({"loss": f"{reduced_loss.item():.4f}", "lr": f"{lr_schedule[epoch]:.6f}"})
 
             # Log to W&B periodically
             if is_main_process(rank) and (global_step + 1) % log_every == 0:
-                log_metrics({
+                metrics = {
                     "ssl/loss": loss.item(),
+                    "ssl/loss_global": reduced_loss.item(),
                     "ssl/learning_rate": lr_schedule[epoch],
                     "ssl/teacher_momentum": momentum_schedule[epoch],
                     "ssl/epoch": epoch + 1,
-                }, step=global_step)
+                    "ssl/center_norm": model.criterion.center.norm().item(),
+                }
+                if model.criterion.last_teacher_entropy is not None:
+                    metrics["ssl/teacher_entropy"] = distributed_mean(
+                        model.criterion.last_teacher_entropy
+                    ).item()
+                if model.criterion.last_student_entropy is not None:
+                    metrics["ssl/student_entropy"] = distributed_mean(
+                        model.criterion.last_student_entropy
+                    ).item()
+                log_metrics(metrics, step=global_step)
 
         # End of epoch
         epoch_time = time.time() - epoch_start
