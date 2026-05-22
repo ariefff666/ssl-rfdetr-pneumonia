@@ -637,6 +637,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 logger=True,
                 prog_bar=False,
                 rank_zero_only=True,
+                sync_dist=trainer.world_size > 1,
             )
             if trainer.is_global_zero:
                 print(f"[Timing] train epoch {trainer.current_epoch}: {elapsed:.1f}s")
@@ -658,6 +659,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 logger=True,
                 prog_bar=False,
                 rank_zero_only=True,
+                sync_dist=trainer.world_size > 1,
             )
             if trainer.is_global_zero:
                 print(f"[Timing] validation epoch {trainer.current_epoch}: {elapsed:.1f}s")
