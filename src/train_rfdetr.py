@@ -510,16 +510,16 @@ def main(config_path: str, ssl_backbone_path: str | None,
     module = RFDETRModelModule(model_config, train_config)
     datamodule = RFDETRDataModule(model_config, train_config)
 
-    # IMPORTANT: DDP on Kaggle T4 is unreliable (both torchrun and Lightning
-    # internal DDP cause deadlocks). Use single GPU with gradient accumulation
-    # to achieve the same effective batch size:
-    #   batch_size=8 × grad_accum=2 × 1 GPU = 16 effective
+    # IMPORTANT: DDP on Kaggle T4 deadlocks (both torchrun and Lightning spawn).
+    # DataParallel (DP) runs in a SINGLE process with batch split across GPUs —
+    # no spawning, no NCCL, no deadlock.
     num_gpus = torch.cuda.device_count()
+    use_dp = num_gpus > 1
     trainer = build_trainer(
         train_config,
         model_config,
-        devices=1,           # Single GPU — avoids DDP deadlock on Kaggle
-        strategy="auto",     # Let Lightning choose (no DDP)
+        devices=num_gpus if use_dp else 1,
+        strategy="dp" if use_dp else "auto",
     )
 
     # Add RSNA evaluation callback (extends, not replaces)
@@ -530,9 +530,10 @@ def main(config_path: str, ssl_backbone_path: str | None,
     )
     trainer.callbacks.append(rsna_callback)
 
-    eff_bs = train_config.batch_size * train_config.grad_accum_steps
-    print(f"\n  Devices: 1 GPU (of {num_gpus} available — DDP disabled for Kaggle stability)")
-    print(f"  Effective batch size: {eff_bs}")
+    eff_bs = train_config.batch_size * train_config.grad_accum_steps * num_gpus
+    strategy_name = "DataParallel (dp)" if use_dp else "single GPU"
+    print(f"\n  Devices: {num_gpus} GPU(s) — {strategy_name}")
+    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps} × gpus={num_gpus})")
     print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
 
     # ── Train ────────────────────────────────────────────────────────────

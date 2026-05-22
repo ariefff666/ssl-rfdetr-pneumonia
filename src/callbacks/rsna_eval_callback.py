@@ -196,25 +196,37 @@ class RSNAEvalCallback(pl.Callback):
 
         # Sweep confidence thresholds
         best_score = -1
+        best_score_pos = -1  # positive-only (images WITH GT boxes)
         best_ct = 0.3
         sweep_results = {}
 
+        # Identify positive images (have GT boxes)
+        pos_image_ids = [iid for iid in self._image_ids if len(self._gt_map.get(iid, [])) > 0]
+        neg_image_ids = [iid for iid in self._image_ids if len(self._gt_map.get(iid, [])) == 0]
+
         for ct in self.conf_thresholds:
             per_image_scores = []
+            per_image_scores_pos = []  # only positive images
             for img_id in self._image_ids:
                 gt = self._gt_map.get(img_id, [])
                 preds = [p for p in pred_by_image.get(img_id, []) if p[4] >= ct]
-                per_image_scores.append(_rsna_score_image(preds, gt))
+                s = _rsna_score_image(preds, gt)
+                per_image_scores.append(s)
+                if len(gt) > 0:
+                    per_image_scores_pos.append(s)
 
             score = float(np.mean(per_image_scores)) if per_image_scores else 0.0
+            score_pos = float(np.mean(per_image_scores_pos)) if per_image_scores_pos else 0.0
             sweep_results[ct] = score
             if score > best_score:
                 best_score = score
+                best_score_pos = score_pos
                 best_ct = ct
 
         # Log metrics — use a SINGLE log call per key to avoid Lightning error
         log_dict = {
             "val/rsna_best_conf": best_ct,
+            "val/rsna_mAP_pos": best_score_pos,  # positive-only (key metric!)
         }
         for ct_val, ct_score in sweep_results.items():
             log_dict[f"val/rsna_conf_{ct_val:.2f}"] = ct_score
@@ -223,12 +235,16 @@ class RSNAEvalCallback(pl.Callback):
         if trainer.logger:
             pl_module.log_dict(log_dict, prog_bar=False, logger=True, rank_zero_only=True)
 
-        # Log the main score to BOTH prog_bar and logger (single call)
+        # Log main scores to BOTH prog_bar and logger (single call each)
         pl_module.log("val/rsna_mAP", best_score, prog_bar=True, logger=True, rank_zero_only=True)
 
         if trainer.is_global_zero:
             print(f"\n[RSNAEval] Epoch {current_epoch}: "
                   f"RSNA mAP@[.4:.75] = {best_score:.4f} (conf={best_ct:.2f})")
+            print(f"[RSNAEval]   ├─ All images (incl. TN):  {best_score:.4f}  "
+                  f"({len(self._image_ids)} images: {len(pos_image_ids)} pos + {len(neg_image_ids)} neg)")
+            print(f"[RSNAEval]   └─ Positive-only (key):    {best_score_pos:.4f}  "
+                  f"({len(pos_image_ids)} images with GT boxes)")
 
         # Clear predictions for next epoch
         self._val_predictions = []
