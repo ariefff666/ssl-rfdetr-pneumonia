@@ -510,41 +510,31 @@ def main(config_path: str, ssl_backbone_path: str | None,
     module = RFDETRModelModule(model_config, train_config)
     datamodule = RFDETRDataModule(model_config, train_config)
 
-    # Multi-GPU strategy selection:
-    # - DDP (torchrun): deadlocks on Kaggle T4 ❌
-    # - DP: removed from Lightning ❌
-    # - ddp_spawn: uses mp.spawn() from single process ✅
-    # - Fallback: single GPU + grad_accum=2
+    # FINAL: All multi-GPU strategies deadlock on Kaggle T4 with RF-DETR:
+    #   - ddp (torchrun): deadlock ❌
+    #   - ddp (Lightning internal): deadlock ❌
+    #   - ddp_spawn: deadlock ❌
+    #   - dp: removed from Lightning ❌
+    # Solution: single GPU + grad_accum_steps=2 → effective batch size 16
     num_gpus = torch.cuda.device_count()
-
-    if num_gpus > 1:
-        strategy = "ddp_spawn"
-        devices = num_gpus
-        eff_bs = train_config.batch_size * train_config.grad_accum_steps * num_gpus
-        strategy_label = f"ddp_spawn ({num_gpus} GPUs)"
-    else:
-        strategy = "auto"
-        devices = 1
-        eff_bs = train_config.batch_size * train_config.grad_accum_steps
-        strategy_label = "single GPU"
-
     trainer = build_trainer(
         train_config,
         model_config,
-        devices=devices,
-        strategy=strategy,
+        devices=1,
+        strategy="auto",
     )
 
-    # Add RSNA evaluation callback (extends, not replaces)
+    # Add RSNA evaluation callback
     rsna_callback = RSNAEvalCallback(
         dataset_dir=dataset_dir,
         eval_interval=1,
-        box_resize_factor=0.875,  # RSNA box resizing strategy
+        box_resize_factor=0.875,
     )
     trainer.callbacks.append(rsna_callback)
 
-    print(f"\n  Devices: {devices} GPU(s) — {strategy_label}")
-    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps} × gpus={devices})")
+    eff_bs = train_config.batch_size * train_config.grad_accum_steps
+    print(f"\n  Devices: 1 GPU (of {num_gpus} available — multi-GPU disabled, Kaggle T4 incompatible)")
+    print(f"  Effective batch size: {eff_bs} (batch={train_config.batch_size} × accum={train_config.grad_accum_steps})")
     print(f"  RSNA Eval: enabled (mAP@[0.4-0.75] every epoch)")
 
     # ── Train ────────────────────────────────────────────────────────────

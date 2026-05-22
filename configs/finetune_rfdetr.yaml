@@ -22,8 +22,8 @@ model:
 # --- Training (Sesuai Proposal Tabel III-6 + RF-DETR Docs) ---
 training:
   epochs: 50
-  batch_size: 8                   # Per-GPU batch size
-  grad_accum_steps: 1             # 8 × 1 × 2 GPUs (DP) = 16 effective batch size
+  batch_size: 8                   # Single GPU on Kaggle T4
+  grad_accum_steps: 2             # 8 × 2 = 16 effective batch size (single GPU)
   learning_rate: 0.0001            # LR for detection head (decoder) - Proposal Tabel III-6
   lr_encoder: 0.00005              # LR for backbone — Proposal Tabel III-6
   weight_decay: 0.0001             # L2 regularization - Proposal Tabel III-6
