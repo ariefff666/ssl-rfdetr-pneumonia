@@ -212,24 +212,19 @@ class RSNAEvalCallback(pl.Callback):
                 best_score = score
                 best_ct = ct
 
-        # Log metrics
+        # Log metrics — use a SINGLE log call per key to avoid Lightning error
+        log_dict = {
+            "val/rsna_best_conf": best_ct,
+        }
+        for ct_val, ct_score in sweep_results.items():
+            log_dict[f"val/rsna_conf_{ct_val:.2f}"] = ct_score
+
+        # Log all non-prog_bar metrics to logger only
         if trainer.logger:
-            log_dict = {
-                "val/rsna_mAP": best_score,
-                "val/rsna_best_conf": best_ct,
-            }
-            # Also log per-threshold breakdown at best confidence
-            for img_id in self._image_ids:
-                gt = self._gt_map.get(img_id, [])
-                preds = [p for p in pred_by_image.get(img_id, []) if p[4] >= best_ct]
-
-            for ct_val, ct_score in sweep_results.items():
-                log_dict[f"val/rsna_conf_{ct_val:.2f}"] = ct_score
-
             pl_module.log_dict(log_dict, prog_bar=False, logger=True, rank_zero_only=True)
 
-        # Also log to progress bar (just the best score)
-        pl_module.log("val/rsna_mAP", best_score, prog_bar=True, logger=False, rank_zero_only=True)
+        # Log the main score to BOTH prog_bar and logger (single call)
+        pl_module.log("val/rsna_mAP", best_score, prog_bar=True, logger=True, rank_zero_only=True)
 
         if trainer.is_global_zero:
             print(f"\n[RSNAEval] Epoch {current_epoch}: "
