@@ -30,6 +30,7 @@ training:
   lr_scheduler: "cosine"           # Cosine Annealing - Proposal Tabel III-6
   warmup_epochs: 2                 # Gradual warmup - Proposal Tabel III-6
   resume_from: null                # Path to checkpoint.pth to resume training from
+  skip_best_epochs: 3              # Applied only when using injected pretrain_weights
 
   # Early stopping
   early_stopping: true
@@ -64,5 +65,5 @@ augmentation:
     blur_limit: [3, 7]
     p: 0.1
   GaussNoise:
-    var_limit: [10, 50]
+    std_range: [0.01, 0.05]        # Albumentations 2.x compatible
     p: 0.1

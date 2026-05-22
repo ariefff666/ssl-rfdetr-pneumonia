@@ -11,18 +11,18 @@ Supports three backbone modes:
 
 Usage:
     # WITH SSL backbone
-    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+    python -m src.train_rfdetr \\
         --config configs/finetune_rfdetr.yaml \\
         --ssl-backbone /path/to/backbone_epoch_100.pth \\
         --run-name rfdetr-ssl
 
     # BASELINE (original DINOv2)
-    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+    python -m src.train_rfdetr \\
         --config configs/finetune_rfdetr.yaml \\
         --run-name rfdetr-baseline
 
     # ViT SUPERVISED
-    torchrun --nproc_per_node=2 -m src.train_rfdetr \\
+    python -m src.train_rfdetr \\
         --config configs/finetune_rfdetr.yaml \\
         --supervised-backbone \\
         --run-name rfdetr-supervised
@@ -102,7 +102,7 @@ MEDICAL_AUG_CONFIG = {
         "p": 0.3,
     },
     "GaussianBlur": {"blur_limit": [3, 7], "p": 0.1},
-    "GaussNoise": {"var_limit": [10, 50], "p": 0.1},
+    "GaussNoise": {"std_range": [0.01, 0.05], "p": 0.1},
 }
 
 
@@ -386,8 +386,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
     # ── Dataset Preparation ──────────────────────────────────────────────
     # NOTE: dataset_dir from config already includes fraction suffix
     # (set by run_kaggle.sh temp config). Do NOT append _frac again.
-    # NOTE: This script runs as a SINGLE process. Lightning's build_trainer()
-    # handles DDP internally — do NOT use torchrun with this script.
+    # NOTE: This script intentionally runs as a single process / single GPU.
+    # Do not launch RF-DETR fine-tuning with torchrun in the Kaggle pipeline.
     dataset_dir = cfg["data"]["dataset_dir"]
     data_fraction = cfg["data"].get("data_fraction", 1.0)
 
@@ -477,6 +477,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
         train_config_kwargs["resume"] = resume_path
     elif pretrain_weights_path:
         train_config_kwargs["pretrain_weights"] = pretrain_weights_path
+        train_config_kwargs["skip_best_epochs"] = train_cfg.get("skip_best_epochs", 3)
 
     # Logging
     if log_cfg.get("use_wandb"):
@@ -502,6 +503,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
     print(f"  W&B run: {final_run_name}")
     if pretrain_weights_path:
         print(f"  Pretrain weights: {pretrain_weights_path}")
+        print(f"  Skip best epochs: {train_config.skip_best_epochs}")
 
     # ── Build PTL Trainer with Custom Callbacks ──────────────────────────
     from rfdetr.training import RFDETRModelModule, RFDETRDataModule, build_trainer

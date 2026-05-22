@@ -11,8 +11,8 @@
 #   3. RSNA Standalone Evaluation (valid + test)
 #   4. Visualizations
 #
-# IMPORTANT: Do NOT use torchrun. Lightning handles DDP internally via
-#            build_trainer(devices="auto", strategy="ddp").
+# IMPORTANT: Do NOT use torchrun for RF-DETR fine-tuning in this pipeline.
+#            Fine-tuning runs single GPU via Custom PTL API; SSL still uses torchrun.
 #
 # Usage:
 #   bash scripts/run_kaggle.sh 0.1           # Fine-tune only (10%)
@@ -55,7 +55,7 @@ touch src/__init__.py src/data/__init__.py src/models/__init__.py src/utils/__in
 # --- GPU Detection ---
 TOTAL_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count())")
 echo "Detected ${TOTAL_GPUS} GPU(s)"
-echo "DDP: handled internally by Lightning (devices='auto')"
+echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
 
 # ==============================================================================
 # INPUT PATHS
@@ -191,7 +191,7 @@ if [ "$SKIP_SSL" -eq 0 ]; then
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
-    # Lightning handles DDP internally — just run python3
+    # RF-DETR fine-tuning is single-process; just run python3
     python3 -m src.train_rfdetr \
         --config "${TEMP_CONFIG}" \
         --ssl-backbone "${FINAL_BACKBONE}" \

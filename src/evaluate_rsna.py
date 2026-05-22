@@ -101,6 +101,65 @@ def rsna_score_single_image(pred_boxes, gt_boxes):
     return np.mean(precisions)
 
 
+def score_predictions_at_threshold(all_preds: dict, all_gt: dict, conf_threshold: float) -> dict:
+    """Score cached predictions at one confidence threshold."""
+    per_image = {}
+    per_image_scores = []
+    per_image_scores_pos = []
+    per_image_scores_neg = []
+    per_threshold_scores = {t: [] for t in RSNA_IOU_THRESHOLDS}
+    per_threshold_scores_pos = {t: [] for t in RSNA_IOU_THRESHOLDS}
+
+    for img_id in all_gt:
+        gt_boxes = all_gt[img_id]
+        pred_boxes = [p for p in all_preds.get(img_id, []) if p[4] >= conf_threshold]
+        img_score = float(rsna_score_single_image(pred_boxes, gt_boxes))
+        has_gt = len(gt_boxes) > 0
+
+        per_image_scores.append(img_score)
+        if has_gt:
+            per_image_scores_pos.append(img_score)
+        else:
+            per_image_scores_neg.append(img_score)
+
+        threshold_scores = {}
+        for t in RSNA_IOU_THRESHOLDS:
+            p = float(rsna_precision_at_iou(pred_boxes, gt_boxes, t))
+            threshold_scores[str(t)] = p
+            per_threshold_scores[t].append(p)
+            if has_gt:
+                per_threshold_scores_pos[t].append(p)
+
+        per_image[str(img_id)] = {
+            "image_id": int(img_id) if isinstance(img_id, (int, np.integer)) else str(img_id),
+            "rsna_score": img_score,
+            "detected_correctly": bool(img_score > 0.5),
+            "has_gt": bool(has_gt),
+            "num_gt": int(len(gt_boxes)),
+            "num_predictions": int(len(pred_boxes)),
+            "threshold_scores": threshold_scores,
+        }
+
+    return {
+        "rsna_score": float(np.mean(per_image_scores)) if per_image_scores else 0.0,
+        "rsna_score_pos": float(np.mean(per_image_scores_pos)) if per_image_scores_pos else 0.0,
+        "rsna_score_neg": float(np.mean(per_image_scores_neg)) if per_image_scores_neg else 0.0,
+        "num_images": int(len(per_image_scores)),
+        "num_positive_images": int(len(per_image_scores_pos)),
+        "num_negative_images": int(len(per_image_scores_neg)),
+        "per_threshold": {
+            str(t): float(np.mean(per_threshold_scores[t])) if per_threshold_scores[t] else 0.0
+            for t in RSNA_IOU_THRESHOLDS
+        },
+        "per_threshold_pos": {
+            str(t): float(np.mean(per_threshold_scores_pos[t]))
+            if per_threshold_scores_pos[t] else 0.0
+            for t in RSNA_IOU_THRESHOLDS
+        },
+        "per_image": per_image,
+    }
+
+
 def load_model(checkpoint_path):
     """Load RF-DETR model from checkpoint (.pth or .ckpt)."""
     import torch
@@ -193,54 +252,58 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
 
     # Step 2: Sweep confidence thresholds
     thresholds_to_try = [round(t, 2) for t in np.arange(0.01, 0.96, 0.02)]  # 50 points
-    best_score = -1
+    best_score = -1.0
     best_threshold = 0.3
-    best_results = None
+    best_scored = None
+    threshold_sweep = {}
 
     for ct in thresholds_to_try:
-        per_image_scores = []
-        per_threshold_scores = {t: [] for t in RSNA_IOU_THRESHOLDS}
-
-        for img_id in all_gt:
-            gt_boxes = all_gt[img_id]
-            # Filter predictions by current confidence threshold
-            pred_boxes = [p for p in all_preds.get(img_id, []) if p[4] >= ct]
-
-            img_score = rsna_score_single_image(pred_boxes, gt_boxes)
-            per_image_scores.append(img_score)
-
-            for t in RSNA_IOU_THRESHOLDS:
-                p = rsna_precision_at_iou(pred_boxes, gt_boxes, t)
-                per_threshold_scores[t].append(p)
-
-        score = float(np.mean(per_image_scores)) if per_image_scores else 0.0
-        print(f"    conf={ct:.2f} → RSNA={score:.4f}")
+        scored = score_predictions_at_threshold(all_preds, all_gt, ct)
+        score = scored["rsna_score"]
+        threshold_sweep[f"{ct:.2f}"] = {
+            "rsna_score": score,
+            "rsna_score_pos": scored["rsna_score_pos"],
+            "rsna_score_neg": scored["rsna_score_neg"],
+        }
+        print(
+            f"    conf={ct:.2f} -> RSNA={score:.4f} "
+            f"(pos={scored['rsna_score_pos']:.4f})"
+        )
 
         if score > best_score:
             best_score = score
             best_threshold = ct
-            best_results = {
-                "rsna_score": score,
-                "best_conf_threshold": ct,
-                "num_images": len(per_image_scores),
-                "split": split,
-                "per_threshold": {
-                    str(t): float(np.mean(per_threshold_scores[t]))
-                    for t in RSNA_IOU_THRESHOLDS
-                },
-            }
+            best_scored = scored
 
-    # Add threshold sweep summary
-    best_results["threshold_sweep"] = {
-        f"{ct:.2f}": float(np.mean([
-            rsna_score_single_image(
-                [p for p in all_preds.get(img_id, []) if p[4] >= ct],
-                all_gt[img_id]
-            ) for img_id in all_gt
-        ])) for ct in thresholds_to_try
+    if best_scored is None:
+        return None
+
+    summary = {
+        "rsna_score": best_scored["rsna_score"],
+        "rsna_score_pos": best_scored["rsna_score_pos"],
+        "rsna_score_neg": best_scored["rsna_score_neg"],
+        "best_conf_threshold": best_threshold,
+        "num_images": best_scored["num_images"],
+        "num_positive_images": best_scored["num_positive_images"],
+        "num_negative_images": best_scored["num_negative_images"],
+        "split": split,
     }
 
-    print(f"\n  ✅ Best: conf={best_threshold:.2f} → RSNA Score={best_score:.4f}")
+    # Keep top-level fields for backward compatibility with older notebooks/scripts.
+    best_results = {
+        **summary,
+        "summary": summary,
+        "per_threshold": best_scored["per_threshold"],
+        "per_threshold_pos": best_scored["per_threshold_pos"],
+        "threshold_sweep": threshold_sweep,
+        "per_image": best_scored["per_image"],
+    }
+
+    print(
+        f"\n  Best: conf={best_threshold:.2f} -> "
+        f"RSNA={best_scored['rsna_score']:.4f}, "
+        f"positive-only={best_scored['rsna_score_pos']:.4f}"
+    )
     return best_results
 
 
@@ -252,6 +315,11 @@ def print_results(results, model_name="Model"):
     print(f"  Split: {results['split']} ({results['num_images']} images)")
     print(f"  Best Conf Threshold: {results.get('best_conf_threshold', 'N/A')}")
     print(f"  RSNA Score (mAP@[.4:.75]): {results['rsna_score']:.4f}")
+    print(f"  RSNA Score Positive-only: {results.get('rsna_score_pos', 0.0):.4f}")
+    print(
+        f"  Images: {results.get('num_positive_images', 0)} positive + "
+        f"{results.get('num_negative_images', 0)} negative"
+    )
     print(f"  {'─'*40}")
     print(f"  Per IoU-threshold breakdown:")
     for t_str, score in results["per_threshold"].items():
@@ -259,9 +327,15 @@ def print_results(results, model_name="Model"):
     if "threshold_sweep" in results:
         print(f"  {'─'*40}")
         print(f"  Confidence threshold sweep:")
-        for ct_str, score in results["threshold_sweep"].items():
-            marker = " ◀ BEST" if abs(score - results['rsna_score']) < 1e-6 else ""
-            print(f"    conf {ct_str}: {score:.4f}{marker}")
+        for ct_str, entry in results["threshold_sweep"].items():
+            if isinstance(entry, dict):
+                score = entry["rsna_score"]
+                score_pos = entry.get("rsna_score_pos", 0.0)
+            else:
+                score = float(entry)
+                score_pos = 0.0
+            marker = " <- BEST" if abs(score - results['rsna_score']) < 1e-6 else ""
+            print(f"    conf {ct_str}: {score:.4f} (pos={score_pos:.4f}){marker}")
     print(f"{'='*60}\n")
 
 
@@ -295,6 +369,8 @@ def main():
 
     results["model_name"] = args.model_name
     results["checkpoint"] = str(args.checkpoint)
+    results["summary"]["model_name"] = args.model_name
+    results["summary"]["checkpoint"] = str(args.checkpoint)
 
     print_results(results, args.model_name)
 

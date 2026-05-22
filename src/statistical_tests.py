@@ -11,6 +11,9 @@ Usage:
         --results-a /path/to/model_a_results.json \\
         --results-b /path/to/model_b_results.json \\
         --output /path/to/stats_output.json
+
+The input JSON can be the full output of evaluate_rsna.py, which contains
+a top-level "per_image" object, or an older raw per-image result dictionary.
 """
 
 import argparse
@@ -19,6 +22,31 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+
+def extract_per_image_results(raw: dict, positive_only: bool = False) -> dict:
+    """
+    Accept both the new evaluator JSON format and the older raw per-image dict.
+
+    New format:
+        {"summary": {...}, "per_image": {"1": {"rsna_score": ...}}}
+    Old format:
+        {"1": {"rsna_score": ...}}
+    """
+    if "per_image" in raw and isinstance(raw["per_image"], dict):
+        per_image = raw["per_image"]
+    else:
+        per_image = raw
+
+    normalized = {}
+    for image_id, entry in per_image.items():
+        if not isinstance(entry, dict) or "rsna_score" not in entry:
+            continue
+        if positive_only and entry.get("has_gt") is False:
+            continue
+        normalized[str(image_id)] = entry
+
+    return normalized
 
 
 def wilcoxon_signed_rank(scores_a: list[float], scores_b: list[float]) -> dict:
@@ -147,7 +175,7 @@ def bootstrap_ci(
 
 
 def run_all_tests(per_image_a: dict, per_image_b: dict, model_a_name: str,
-                  model_b_name: str) -> dict:
+                  model_b_name: str, positive_only: bool = False) -> dict:
     """
     Run all three statistical tests given per-image results from two models.
 
@@ -166,6 +194,7 @@ def run_all_tests(per_image_a: dict, per_image_b: dict, model_a_name: str,
     results = {
         "comparison": f"{model_a_name} vs {model_b_name}",
         "n_images": len(common_ids),
+        "positive_only": bool(positive_only),
         "mean_score_a": float(np.mean(scores_a)),
         "mean_score_b": float(np.mean(scores_b)),
         "tests": {
@@ -180,10 +209,15 @@ def run_all_tests(per_image_a: dict, per_image_b: dict, model_a_name: str,
 
 def print_results(results: dict) -> None:
     """Pretty-print statistical test results."""
+    if "error" in results:
+        print(f"\nStatistical test error: {results['error']}\n")
+        return
+
     print(f"\n{'='*65}")
     print(f"  Statistical Tests: {results['comparison']}")
     print(f"{'='*65}")
     print(f"  Images: {results['n_images']}")
+    print(f"  Positive-only: {results.get('positive_only', False)}")
     print(f"  Mean Score A: {results['mean_score_a']:.4f}")
     print(f"  Mean Score B: {results['mean_score_b']:.4f}")
 
@@ -214,15 +248,23 @@ def main():
                         help="Path to model B per-image results JSON")
     parser.add_argument("--name-a", type=str, default="Model A")
     parser.add_argument("--name-b", type=str, default="Model B")
+    parser.add_argument("--positive-only", action="store_true",
+                        help="Compare only images that have ground-truth boxes.")
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
 
     with open(args.results_a) as f:
-        per_image_a = json.load(f)
+        per_image_a = extract_per_image_results(json.load(f), args.positive_only)
     with open(args.results_b) as f:
-        per_image_b = json.load(f)
+        per_image_b = extract_per_image_results(json.load(f), args.positive_only)
 
-    results = run_all_tests(per_image_a, per_image_b, args.name_a, args.name_b)
+    results = run_all_tests(
+        per_image_a,
+        per_image_b,
+        args.name_a,
+        args.name_b,
+        positive_only=args.positive_only,
+    )
     print_results(results)
 
     if args.output:

@@ -14,6 +14,9 @@ Usage (single GPU):
 
 Usage (multi-GPU via torchrun on Kaggle T4x2):
     torchrun --nproc_per_node=2 -m src.train_ssl --config configs/ssl_pretrain.yaml
+
+Resume from a full SSL checkpoint:
+    python -m src.train_ssl --config configs/ssl_pretrain.yaml --resume /path/to/checkpoint.pth
 """
 
 import argparse
@@ -97,9 +100,12 @@ def is_main_process(rank: int) -> bool:
     return rank == 0
 
 
-def main(config_path: str) -> None:
+def main(config_path: str, resume_from: str | None = None) -> None:
     """Main SSL pre-training loop."""
     cfg = load_config(config_path)
+    if resume_from:
+        cfg.setdefault("checkpoint", {})["resume_from"] = resume_from
+
     rank, local_rank, world_size = setup_distributed()
 
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
@@ -364,5 +370,11 @@ if __name__ == "__main__":
         default="configs/ssl_pretrain.yaml",
         help="Path to SSL config YAML",
     )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Path to a full SSL checkpoint to resume from.",
+    )
     args = parser.parse_args()
-    main(args.config)
+    main(args.config, args.resume)
