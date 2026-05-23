@@ -148,7 +148,7 @@ if [ "$RUN_DDP" -eq 1 ]; then
         --strategy ddp_find_unused_parameters_true
         --grad-accum-steps 1
         --num-workers 2
-        --checkpoint-interval 1
+        --checkpoint-interval "${DDP_CHECKPOINT_INTERVAL:-50}"
         --num-sanity-val-steps 0
     )
     if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
@@ -200,13 +200,17 @@ echo "RF-DETR run mode: ${RUN_MODE}"
 
 # SSL Backbone checkpoint (for resume or fine-tuning)
 SSL_CKPT_RESUME="/kaggle/input/datasets/arief666/rfdetr-ssl-checkpoint/ssl_checkpoint.pth"
-BACKBONE_100EP="/kaggle/input/datasets/arief666/rfdetr-ssl-backbone-100ep/backbone_epoch_100.pth"
+BACKBONE_100EP="/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_100.pth"
+BACKBONE_100EP_LEGACY="/kaggle/input/datasets/arief666/rfdetr-ssl-backbone-100ep/backbone_epoch_100.pth"
 BACKBONE_50EP="/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_50 (p16).pth"
 
 # Determine best available backbone
 if [ -f "$BACKBONE_100EP" ]; then
     FINAL_BACKBONE="$BACKBONE_100EP"
     echo "SSL Backbone: ${FINAL_BACKBONE} (100 epoch)"
+elif [ -f "$BACKBONE_100EP_LEGACY" ]; then
+    FINAL_BACKBONE="$BACKBONE_100EP_LEGACY"
+    echo "SSL Backbone: ${FINAL_BACKBONE} (100 epoch legacy path)"
 elif [ -f "$BACKBONE_50EP" ]; then
     FINAL_BACKBONE="$BACKBONE_50EP"
     echo "SSL Backbone: ${FINAL_BACKBONE} (50 epoch — will resume to 100 if --ssl flag set)"
@@ -238,6 +242,56 @@ RUN_NAME="rfdetr-frac${FRAC_PCT}${RUN_SUFFIX}"
 SSL_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-ssl"
 BASELINE_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-baseline"
 SUPERVISED_DIR="/kaggle/working/checkpoints/rfdetr/${RUN_NAME}-supervised"
+
+print_disk_usage() {
+    echo "Disk usage:"
+    df -h /kaggle/working /tmp || true
+}
+
+cleanup_transient_checkpoints() {
+    local dir="$1"
+    [ -d "$dir" ] || return 0
+
+    local removed=0
+    shopt -s nullglob
+    for f in "$dir"/checkpoint_*.ckpt "$dir"/last.ckpt "$dir"/*.tmp; do
+        rm -f "$f" && removed=$((removed + 1))
+    done
+    shopt -u nullglob
+
+    if [ "$removed" -gt 0 ]; then
+        echo "Cleaned ${removed} transient Lightning checkpoint(s) from ${dir}"
+    fi
+}
+
+cleanup_all_transient_checkpoints() {
+    cleanup_transient_checkpoints "${SSL_DIR}"
+    cleanup_transient_checkpoints "${BASELINE_DIR}"
+    cleanup_transient_checkpoints "${SUPERVISED_DIR}"
+}
+
+ensure_free_space() {
+    local min_gb="${KAGGLE_MIN_FREE_GB:-${MIN_FREE_GB:-4}}"
+    local avail_kb
+    avail_kb=$(df -Pk /kaggle/working | awk 'NR==2 {print $4}')
+    local min_kb=$((min_gb * 1024 * 1024))
+
+    if [ "${avail_kb:-0}" -lt "$min_kb" ]; then
+        echo "WARNING: Low /kaggle/working free space. Cleaning transient checkpoints..."
+        cleanup_all_transient_checkpoints
+        print_disk_usage
+        avail_kb=$(df -Pk /kaggle/working | awk 'NR==2 {print $4}')
+    fi
+
+    if [ "${avail_kb:-0}" -lt "$min_kb" ]; then
+        echo "ERROR: /kaggle/working has less than ${min_gb}GB free. Stop before training to avoid corrupted checkpoint writes."
+        exit 1
+    fi
+}
+
+cleanup_all_transient_checkpoints
+trap cleanup_all_transient_checkpoints EXIT
+ensure_free_space
 
 # --- Dataset dir per fraction ---
 if [ "$FRAC_PCT" -eq 100 ]; then
@@ -342,11 +396,15 @@ if mode_enabled ssl; then
     echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
+    ensure_free_space
+
     "${TRAIN_LAUNCH[@]}" \
         --config "${TEMP_CONFIG}" \
         --ssl-backbone "${FINAL_BACKBONE}" \
         --run-name "${RUN_NAME}" \
         "${TRAIN_EXTRA_ARGS[@]}"
+    cleanup_transient_checkpoints "${SSL_DIR}"
+    ensure_free_space
 fi
 
 # ==============================================================================
@@ -358,10 +416,14 @@ if mode_enabled baseline; then
     echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
     echo "============================================================"
 
+    ensure_free_space
+
     "${TRAIN_LAUNCH[@]}" \
         --config "${TEMP_CONFIG}" \
         --run-name "${RUN_NAME}" \
         "${TRAIN_EXTRA_ARGS[@]}"
+    cleanup_transient_checkpoints "${BASELINE_DIR}"
+    ensure_free_space
 fi
 
 # ==============================================================================
@@ -373,11 +435,15 @@ if mode_enabled supervised; then
     echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
     echo "============================================================"
 
+    ensure_free_space
+
     "${TRAIN_LAUNCH[@]}" \
         --config "${TEMP_CONFIG}" \
         --supervised-backbone \
         --run-name "${RUN_NAME}" \
         "${TRAIN_EXTRA_ARGS[@]}"
+    cleanup_transient_checkpoints "${SUPERVISED_DIR}"
+    ensure_free_space
 fi
 
 if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_VALIDATE" -eq 0 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ]; then

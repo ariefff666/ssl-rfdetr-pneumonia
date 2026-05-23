@@ -298,6 +298,30 @@ def _remove_ddp_unsafe_rfdetr_callbacks(trainer) -> list[str]:
     return removed
 
 
+def _disable_lightning_periodic_checkpoints(trainer) -> list[str]:
+    """Remove PTL full-state checkpoint callbacks; RF-DETR best .pth files stay active."""
+    try:
+        from pytorch_lightning.callbacks import ModelCheckpoint
+    except Exception:
+        return []
+
+    removed = []
+    kept_callbacks = []
+    for callback in trainer.callbacks:
+        if isinstance(callback, ModelCheckpoint):
+            name = callback.__class__.__name__
+            dirpath = getattr(callback, "dirpath", None)
+            filename = getattr(callback, "filename", None)
+            removed.append(f"{name}(dirpath={dirpath}, filename={filename})")
+            continue
+        kept_callbacks.append(callback)
+
+    if removed:
+        trainer.callbacks = kept_callbacks
+
+    return removed
+
+
 def get_model_config_class(variant: str):
     """Get the RF-DETR config class for the given variant."""
     from rfdetr.config import (
@@ -896,6 +920,17 @@ def main(config_path: str, ssl_backbone_path: str | None,
 
     trainer = build_trainer(train_config, model_config, **trainer_kwargs)
     removed_ddp_callbacks = []
+    removed_lightning_checkpoint_callbacks = []
+    if distributed:
+        removed_lightning_checkpoint_callbacks = _disable_lightning_periodic_checkpoints(trainer)
+        if _is_rank_zero():
+            if removed_lightning_checkpoint_callbacks:
+                print(
+                    "[DDP] Removed periodic Lightning .ckpt callbacks to protect "
+                    "/kaggle/working space. RF-DETR best .pth checkpoints remain enabled."
+                )
+            else:
+                print("[DDP] No periodic Lightning .ckpt callbacks found.")
 
     class EpochTimingCallback(Callback):
         """Log train/validation wall time so single-GPU vs DDP runs are comparable."""
@@ -948,6 +983,103 @@ def main(config_path: str, ssl_backbone_path: str | None,
             if trainer.is_global_zero:
                 print(f"[Timing] validation epoch {trainer.current_epoch}: {elapsed:.1f}s")
 
+    class KaggleDiskGuardCallback(Callback):
+        """Keep transient Lightning checkpoints from filling /kaggle/working."""
+
+        def __init__(self, checkpoint_dir: Path, min_free_gb: int = 4):
+            self.checkpoint_dir = Path(checkpoint_dir)
+            self.min_free_gb = min_free_gb
+
+        def _cleanup_transient_checkpoints(self):
+            if not self.checkpoint_dir.exists():
+                return 0
+            removed = 0
+            patterns = ("checkpoint_*.ckpt", "last.ckpt", "*.tmp")
+            for pattern in patterns:
+                for path in self.checkpoint_dir.glob(pattern):
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except FileNotFoundError:
+                        pass
+            return removed
+
+        def _check_space(self, trainer, stage: str):
+            if not trainer.is_global_zero:
+                return
+            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            removed = self._cleanup_transient_checkpoints()
+            if removed:
+                print(
+                    f"[DiskGuard] Removed {removed} transient Lightning checkpoint(s) "
+                    f"from {self.checkpoint_dir}"
+                )
+            free_gb = shutil.disk_usage(self.checkpoint_dir).free / (1024 ** 3)
+            if free_gb < self.min_free_gb:
+                raise RuntimeError(
+                    f"[DiskGuard] Free space is {free_gb:.1f}GB during {stage}; "
+                    f"need at least {self.min_free_gb}GB. Clean /kaggle/working or "
+                    "raise KAGGLE_MIN_FREE_GB only if you intentionally accept the risk."
+                )
+
+        def on_fit_start(self, trainer, pl_module):
+            self._check_space(trainer, "fit_start")
+
+        def on_train_epoch_start(self, trainer, pl_module):
+            self._check_space(trainer, f"train_epoch_{trainer.current_epoch}_start")
+
+        def on_validation_epoch_start(self, trainer, pl_module):
+            self._check_space(trainer, f"validation_epoch_{trainer.current_epoch}_start")
+
+        def on_train_epoch_end(self, trainer, pl_module):
+            self._check_space(trainer, f"train_epoch_{trainer.current_epoch}_end")
+
+    class DDPMAPSyncPatchCallback(Callback):
+        """Disable sync_on_compute on RF-DETR MAP metrics to avoid DDP validation stalls."""
+
+        def __init__(self):
+            self._saved_flags = []
+            self._reported_ids = set()
+
+        def _patch_map_metrics(self, trainer):
+            already_patched = {id(metric) for metric, _ in self._saved_flags}
+            patched = []
+            for callback in trainer.callbacks:
+                for attr in ("map_metric", "map_metric_ema"):
+                    metric = getattr(callback, attr, None)
+                    if (
+                        metric is not None
+                        and id(metric) not in already_patched
+                        and hasattr(metric, "sync_on_compute")
+                        and metric.sync_on_compute
+                    ):
+                        self._saved_flags.append((metric, True))
+                        metric.sync_on_compute = False
+                        patched.append(f"{callback.__class__.__name__}.{attr}")
+
+            if patched and _is_rank_zero():
+                new_items = [item for item in patched if item not in self._reported_ids]
+                if new_items:
+                    self._reported_ids.update(new_items)
+                    print("[DDP] Patched MAP sync_on_compute=False: " + ", ".join(new_items))
+
+        def setup(self, trainer, pl_module, stage=None):
+            self._patch_map_metrics(trainer)
+
+        def on_fit_start(self, trainer, pl_module):
+            self._patch_map_metrics(trainer)
+
+        def on_validation_start(self, trainer, pl_module):
+            self._patch_map_metrics(trainer)
+
+        def on_validation_epoch_start(self, trainer, pl_module):
+            self._patch_map_metrics(trainer)
+
+        def on_fit_end(self, trainer, pl_module):
+            for metric, sync_on_compute in self._saved_flags:
+                if hasattr(metric, "sync_on_compute"):
+                    metric.sync_on_compute = sync_on_compute
+
     rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
     if ddp_full_val_enabled:
         if _is_rank_zero() and rsna_interval > 0:
@@ -965,6 +1097,11 @@ def main(config_path: str, ssl_backbone_path: str | None,
             coco_metrics=ddp_full_val_enabled,
         )
         trainer.callbacks.append(rsna_callback)
+    if distributed and lightning_val_enabled:
+        trainer.callbacks.append(DDPMAPSyncPatchCallback())
+    if distributed:
+        min_free_gb = int(os.environ.get("KAGGLE_MIN_FREE_GB", "4"))
+        trainer.callbacks.append(KaggleDiskGuardCallback(output_dir, min_free_gb=min_free_gb))
     trainer.callbacks.append(EpochTimingCallback())
 
     if distributed and world_size > 1:
@@ -1036,6 +1173,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "limit_val_batches": limit_val_batches,
             "ddp_full_val": ddp_full_val_enabled,
             "removed_ddp_callbacks": removed_ddp_callbacks,
+            "removed_lightning_checkpoint_callbacks": removed_lightning_checkpoint_callbacks,
             "lr": train_cfg.get("learning_rate"),
             "lr_encoder": train_cfg.get("lr_encoder"),
             "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
