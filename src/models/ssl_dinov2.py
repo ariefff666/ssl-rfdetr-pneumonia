@@ -85,6 +85,16 @@ class DINOLoss(nn.Module):
         self.last_teacher_entropy = None
         self.last_student_entropy = None
 
+    @torch.no_grad()
+    def _outputs_are_finite(self, outputs: list[torch.Tensor]) -> bool:
+        """Check finite logits consistently across distributed ranks."""
+        local_ok = all(torch.isfinite(out.detach()).all().item() for out in outputs)
+        if dist.is_available() and dist.is_initialized():
+            flag = outputs[0].new_tensor([1 if local_ok else 0], dtype=torch.int32)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            return bool(flag.item())
+        return local_ok
+
     def forward(
         self,
         student_output: list[torch.Tensor],
@@ -100,9 +110,18 @@ class DINOLoss(nn.Module):
         Returns:
             Scalar loss tensor.
         """
+        # Compute the distributional loss in FP32 even when the backbone/head
+        # forward pass uses AMP. The 65k prototype logits plus low teacher
+        # temperature are more fragile in FP16 late in training.
+        student_output = [s.float() for s in student_output]
+        teacher_output = [t.float() for t in teacher_output]
+
+        if not self._outputs_are_finite(student_output + teacher_output):
+            return student_output[0].new_tensor(float("nan"))
+
         # Teacher: sharpen + center
         teacher_probs = [
-            F.softmax((t - self.center) / self.teacher_temp, dim=-1).detach()
+            F.softmax((t - self.center.float()) / self.teacher_temp, dim=-1).detach()
             for t in teacher_output
         ]
 
@@ -141,7 +160,8 @@ class DINOLoss(nn.Module):
         total_loss /= n_loss_terms
 
         # Update center with exponential moving average
-        self._update_center(teacher_output)
+        if torch.isfinite(total_loss.detach()):
+            self._update_center(teacher_output)
 
         return total_loss
 

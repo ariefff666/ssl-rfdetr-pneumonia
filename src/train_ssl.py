@@ -110,6 +110,16 @@ def distributed_mean(value: torch.Tensor) -> torch.Tensor:
     return value
 
 
+def distributed_any_nonfinite(value: torch.Tensor) -> bool:
+    """Return True if any rank has NaN/Inf in the given tensor."""
+    local_bad = not torch.isfinite(value.detach()).all().item()
+    if dist.is_available() and dist.is_initialized():
+        flag = value.new_tensor([1 if local_bad else 0], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.SUM)
+        return flag.item() > 0
+    return local_bad
+
+
 def sync_model_state(module: nn.Module, src: int = 0) -> None:
     """Broadcast parameters and buffers so manual distributed training starts identical."""
     if not dist.is_available() or not dist.is_initialized():
@@ -286,7 +296,8 @@ def main(
     )
 
     # Mixed precision scaler
-    scaler = torch.amp.GradScaler("cuda")
+    use_amp = bool(train_cfg.get("use_amp", True)) and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # -------------------------------------------------------------------------
     # Checkpointing — resume if specified
@@ -354,6 +365,7 @@ def main(
     # -------------------------------------------------------------------------
     log_every = cfg["logging"]["log_every_steps"]
     grad_clip = train_cfg["gradient_clip_norm"]
+    stop_on_nonfinite_loss = train_cfg.get("stop_on_nonfinite_loss", True)
 
     for epoch in range(start_epoch, train_cfg["epochs"]):
         if sampler is not None:
@@ -382,11 +394,54 @@ def main(
                 "local_crops": batch["local_crops"].to(device, non_blocking=True),
             }
 
+            optimizer.zero_grad(set_to_none=True)
+
             # Forward + backward with mixed precision
-            with torch.amp.autocast("cuda"):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 loss = model.compute_loss(batch)
 
-            optimizer.zero_grad()
+            if distributed_any_nonfinite(loss):
+                if is_main_process(rank):
+                    debug_path = save_dir / f"nonfinite_epoch_{epoch + 1}_step_{step + 1}.pt"
+                    torch.save(
+                        {
+                            "epoch": epoch,
+                            "step": step,
+                            "global_step": global_step,
+                            "loss": loss.detach().float().cpu(),
+                            "lr": lr_schedule[epoch],
+                            "amp_enabled": use_amp,
+                            "grad_scaler_scale": scaler.get_scale() if use_amp else None,
+                            "center_norm": model.criterion.center.detach().float().norm().cpu(),
+                            "teacher_entropy": (
+                                model.criterion.last_teacher_entropy.detach().float().cpu()
+                                if model.criterion.last_teacher_entropy is not None
+                                else None
+                            ),
+                            "student_entropy": (
+                                model.criterion.last_student_entropy.detach().float().cpu()
+                                if model.criterion.last_student_entropy is not None
+                                else None
+                            ),
+                        },
+                        debug_path,
+                    )
+                    print(
+                        "[SSL] ERROR: non-finite loss detected at "
+                        f"epoch {epoch + 1}, step {step + 1}. "
+                        f"Debug state saved to: {debug_path}"
+                    )
+                    print(
+                        "[SSL] Stop this run and resume from the last clean "
+                        "checkpoint; do not use checkpoints saved after this event."
+                    )
+                if stop_on_nonfinite_loss:
+                    cleanup_distributed()
+                    raise RuntimeError(
+                        "Non-finite SSL loss detected. Resume from the last clean checkpoint."
+                    )
+                continue
+
             scaler.scale(loss).backward()
             # Gradient clipping
             scaler.unscale_(optimizer)
