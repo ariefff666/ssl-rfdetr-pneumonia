@@ -110,10 +110,60 @@ def distributed_mean(value: torch.Tensor) -> torch.Tensor:
     return value
 
 
+def sync_model_state(module: nn.Module, src: int = 0) -> None:
+    """Broadcast parameters and buffers so manual distributed training starts identical."""
+    if not dist.is_available() or not dist.is_initialized():
+        return
+    for param in module.parameters():
+        dist.broadcast(param.data, src=src)
+    for buffer in module.buffers():
+        dist.broadcast(buffer.data, src=src)
+
+
+def sync_gradients(params: list[torch.nn.Parameter]) -> None:
+    """Average gradients across ranks, matching DDP's effective update."""
+    if not dist.is_available() or not dist.is_initialized():
+        return
+    world_size = dist.get_world_size()
+    max_bucket_numel = 10_000_000
+
+    def flush(bucket: list[torch.Tensor]) -> None:
+        if not bucket:
+            return
+        flat = torch.cat([grad.reshape(-1) for grad in bucket])
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat.div_(world_size)
+        offset = 0
+        for grad in bucket:
+            numel = grad.numel()
+            grad.copy_(flat[offset:offset + numel].view_as(grad))
+            offset += numel
+
+    buckets: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    bucket_sizes: dict[tuple[torch.device, torch.dtype], int] = {}
+    for param in params:
+        if param.grad is None:
+            continue
+        grad = param.grad.detach()
+        key = (grad.device, grad.dtype)
+        bucket = buckets.setdefault(key, [])
+        bucket_size = bucket_sizes.get(key, 0)
+        if bucket and bucket_size + grad.numel() > max_bucket_numel:
+            flush(bucket)
+            bucket.clear()
+            bucket_size = 0
+        bucket.append(grad)
+        bucket_sizes[key] = bucket_size + grad.numel()
+
+    for bucket in buckets.values():
+        flush(bucket)
+
+
 def main(
     config_path: str,
     resume_from: str | None = None,
     ddp_find_unused_override: bool | None = None,
+    ddp_backend_override: str | None = None,
 ) -> None:
     """Main SSL pre-training loop."""
     cfg = load_config(config_path)
@@ -121,6 +171,8 @@ def main(
         cfg.setdefault("checkpoint", {})["resume_from"] = resume_from
     if ddp_find_unused_override is not None:
         cfg.setdefault("training", {})["ddp_find_unused_parameters"] = ddp_find_unused_override
+    if ddp_backend_override is not None:
+        cfg.setdefault("training", {})["ddp_backend"] = ddp_backend_override
 
     rank, local_rank, world_size = setup_distributed()
 
@@ -182,7 +234,8 @@ def main(
             + ", ".join(frozen_unused)
         )
 
-    if world_size > 1:
+    ddp_backend = train_cfg.get("ddp_backend", "manual")
+    if world_size > 1 and ddp_backend == "ddp":
         find_unused = train_cfg.get("ddp_find_unused_parameters", False)
         # Only wrap student parts in DDP (teacher is updated via EMA, not gradients)
         model.student_backbone = DDP(
@@ -195,6 +248,8 @@ def main(
             device_ids=[local_rank],
             find_unused_parameters=find_unused,
         )
+    elif world_size > 1 and is_main_process(rank):
+        print("[SSL] Using manual distributed gradient sync (DDP wrapper disabled).")
 
     # -------------------------------------------------------------------------
     # Optimizer & Schedulers
@@ -267,7 +322,13 @@ def main(
                 )
         start_epoch = ckpt["epoch"] + 1
         if is_main_process(rank):
-            print(f"Resumed from checkpoint: epoch {start_epoch}")
+            print(
+                f"Resumed from checkpoint epoch {start_epoch}; "
+                f"next epoch: {start_epoch + 1}"
+            )
+
+    if world_size > 1 and ddp_backend != "ddp":
+        sync_model_state(model, src=0)
 
     # -------------------------------------------------------------------------
     # W&B Logging
@@ -321,6 +382,8 @@ def main(
             scaler.scale(loss).backward()
             # Gradient clipping
             scaler.unscale_(optimizer)
+            if world_size > 1 and ddp_backend != "ddp":
+                sync_gradients(params)
             nn.utils.clip_grad_norm_(params, grad_clip)
             scaler.step(optimizer)
             scaler.update()
@@ -432,9 +495,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Enable DDP find_unused_parameters as a fallback for new backbones.",
     )
+    parser.add_argument(
+        "--ddp-backend",
+        choices=["manual", "ddp"],
+        default=None,
+        help="Distributed backend for SSL. Default/config is manual for Kaggle stability.",
+    )
     args = parser.parse_args()
     main(
         args.config,
         args.resume,
         ddp_find_unused_override=True if args.ddp_find_unused else None,
+        ddp_backend_override=args.ddp_backend,
     )

@@ -43,6 +43,10 @@ training:
   # Keep false because unused HF DINOv2 parameters (mask_token/pooler) are
   # frozen in code before DDP wrapping. Set true only for debugging new backbones.
   ddp_find_unused_parameters: false
+  # Manual uses torchrun + DistributedSampler + explicit gradient all-reduce.
+  # It avoids DDP reducer hangs when the same ViT backbone is forwarded for
+  # global and local crops in one SSL iteration.
+  ddp_backend: "manual"            # "manual" (stable) or "ddp" (debug only)
 
   # Optimizer
   optimizer: "adamw"
