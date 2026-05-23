@@ -110,11 +110,17 @@ def distributed_mean(value: torch.Tensor) -> torch.Tensor:
     return value
 
 
-def main(config_path: str, resume_from: str | None = None) -> None:
+def main(
+    config_path: str,
+    resume_from: str | None = None,
+    ddp_find_unused_override: bool | None = None,
+) -> None:
     """Main SSL pre-training loop."""
     cfg = load_config(config_path)
     if resume_from:
         cfg.setdefault("checkpoint", {})["resume_from"] = resume_from
+    if ddp_find_unused_override is not None:
+        cfg.setdefault("training", {})["ddp_find_unused_parameters"] = ddp_find_unused_override
 
     rank, local_rank, world_size = setup_distributed()
 
@@ -169,6 +175,13 @@ def main(config_path: str, resume_from: str | None = None) -> None:
         center_momentum=train_cfg.get("center_momentum", 0.9),
     ).to(device)
 
+    frozen_unused = model.freeze_unused_student_parameters()
+    if is_main_process(rank) and frozen_unused:
+        print(
+            "[SSL] Frozen unused student backbone parameters for DDP: "
+            + ", ".join(frozen_unused)
+        )
+
     if world_size > 1:
         find_unused = train_cfg.get("ddp_find_unused_parameters", False)
         # Only wrap student parts in DDP (teacher is updated via EMA, not gradients)
@@ -186,6 +199,9 @@ def main(config_path: str, resume_from: str | None = None) -> None:
     # -------------------------------------------------------------------------
     # Optimizer & Schedulers
     # -------------------------------------------------------------------------
+    # Keep frozen params in the optimizer list for backward-compatible resume
+    # from checkpoints written before mask_token/pooler were frozen. They have
+    # grad=None, so AdamW will not update them.
     params = list(model.student_backbone.parameters()) + list(model.student_head.parameters())
     optimizer = torch.optim.AdamW(
         params,
@@ -241,7 +257,14 @@ def main(config_path: str, resume_from: str | None = None) -> None:
                     
         print("=> Memuat state_dict yang sudah diratakan (flattened) ke dalam model...")
         model.load_state_dict(flat_state, strict=False)
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        try:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        except ValueError as exc:
+            if is_main_process(rank):
+                print(
+                    "[SSL] WARNING: optimizer state did not match current "
+                    f"parameter groups; continuing with a fresh optimizer. {exc}"
+                )
         start_epoch = ckpt["epoch"] + 1
         if is_main_process(rank):
             print(f"Resumed from checkpoint: epoch {start_epoch}")
@@ -404,5 +427,14 @@ if __name__ == "__main__":
         default=None,
         help="Path to a full SSL checkpoint to resume from.",
     )
+    parser.add_argument(
+        "--ddp-find-unused",
+        action="store_true",
+        help="Enable DDP find_unused_parameters as a fallback for new backbones.",
+    )
     args = parser.parse_args()
-    main(args.config, args.resume)
+    main(
+        args.config,
+        args.resume,
+        ddp_find_unused_override=True if args.ddp_find_unused else None,
+    )

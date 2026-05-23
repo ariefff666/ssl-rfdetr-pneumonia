@@ -315,6 +315,23 @@ class SSLDINOv2(nn.Module):
         print(f"[SSL] Backbone embed_dim={embed_dim}, projection_dim={projection_dim}")
         print(f"[SSL] Backbone source: {backbone_source}")
 
+    def freeze_unused_student_parameters(self) -> list[str]:
+        """
+        Freeze DINOv2 parameters that are not used by this SSL objective.
+
+        HuggingFace DINOv2 exposes parameters such as mask_token (and sometimes
+        pooler weights) that are useful for other tasks but do not participate in
+        our CLS-token DINO loss. In DDP, leaving them trainable makes the reducer
+        wait for gradients that will never be produced.
+        """
+        frozen = []
+        unused_name_parts = ("mask_token", "pooler")
+        for name, param in self.student_backbone.named_parameters():
+            if any(part in name for part in unused_name_parts):
+                param.requires_grad = False
+                frozen.append(name)
+        return frozen
+
     def _extract_cls(self, outputs) -> torch.Tensor:
         """
         Aman mengekstrak representasi global dari berbagai bentuk output.
@@ -378,8 +395,8 @@ class SSLDINOv2(nn.Module):
         teacher_outputs = [teacher_out_1, teacher_out_2]
 
         # Student: process all crops
-        student_out_1 = self.forward_student(global_1)
-        student_out_2 = self.forward_student(global_2)
+        global_student = self.forward_student(torch.cat([global_1, global_2], dim=0))
+        student_out_1, student_out_2 = global_student.chunk(2, dim=0)
         student_outputs = [student_out_1, student_out_2]
 
         # Process local crops

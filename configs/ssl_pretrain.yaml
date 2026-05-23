@@ -40,6 +40,8 @@ training:
   student_temp: 0.10              # Higher temp softens student distribution
   center_momentum: 0.9            # DINO center EMA; synchronized across DDP ranks
   gradient_clip_norm: 3.0         # Max gradient norm for clipping
+  # Keep false because unused HF DINOv2 parameters (mask_token/pooler) are
+  # frozen in code before DDP wrapping. Set true only for debugging new backbones.
   ddp_find_unused_parameters: false
 
   # Optimizer
