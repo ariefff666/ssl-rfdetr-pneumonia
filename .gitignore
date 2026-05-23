@@ -48,3 +48,6 @@ extract.py
 analyze_csv.py
 screencapture-*.pdf
 panduan_skripsi.md
+
+# Others
+.playwright-mcp

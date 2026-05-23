@@ -39,6 +39,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -126,6 +127,125 @@ def _train_config_accepts(config_cls, name: str) -> bool:
     if name in params:
         return True
     return any(param.kind == param.VAR_KEYWORD for param in params.values())
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    """Create a symlink for dataset files, falling back to a copy when needed."""
+    if dst.exists() or dst.is_symlink():
+        return
+    try:
+        os.symlink(src.resolve(), dst)
+    except (OSError, NotImplementedError, FileExistsError):
+        try:
+            shutil.copy2(src, dst)
+        except (shutil.SameFileError, FileExistsError):
+            pass
+
+
+def _link_or_copy_split(src_split: Path, dst_split: Path) -> None:
+    """Mirror a COCO split directory without duplicating image data when possible."""
+    if dst_split.exists() or dst_split.is_symlink():
+        return
+    try:
+        os.symlink(src_split.resolve(), dst_split, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError, FileExistsError):
+        pass
+
+    dst_split.mkdir(parents=True, exist_ok=True)
+    for src_file in src_split.iterdir():
+        dst_file = dst_split / src_file.name
+        if src_file.is_file():
+            _link_or_copy_file(src_file, dst_file)
+
+
+def _filter_coco_to_positive_images(src_ann: Path, dst_split: Path) -> dict:
+    """Write COCO annotations that exclude images without any boxes."""
+    with open(src_ann, "r") as f:
+        coco = json.load(f)
+
+    image_ids_with_boxes = {ann["image_id"] for ann in coco.get("annotations", [])}
+    kept_images = [img for img in coco.get("images", []) if img["id"] in image_ids_with_boxes]
+    id_map = {img["id"]: idx + 1 for idx, img in enumerate(kept_images)}
+
+    filtered_images = []
+    for img in kept_images:
+        new_img = dict(img)
+        new_img["id"] = id_map[img["id"]]
+        filtered_images.append(new_img)
+
+    filtered_annotations = []
+    for idx, ann in enumerate(coco.get("annotations", []), start=1):
+        if ann["image_id"] not in id_map:
+            continue
+        new_ann = dict(ann)
+        new_ann["id"] = idx
+        new_ann["image_id"] = id_map[ann["image_id"]]
+        filtered_annotations.append(new_ann)
+
+    filtered = {
+        "images": filtered_images,
+        "annotations": filtered_annotations,
+        "categories": coco.get("categories", []),
+    }
+    dst_split.mkdir(parents=True, exist_ok=True)
+    with open(dst_split / "_annotations.coco.json", "w") as f:
+        json.dump(filtered, f, indent=2)
+
+    return {
+        "src_images": len(coco.get("images", [])),
+        "kept_images": len(filtered_images),
+        "filtered_images": len(coco.get("images", [])) - len(filtered_images),
+        "annotations": len(filtered_annotations),
+    }
+
+
+def _prepare_ddp_safe_val_dataset(source_dataset_dir: Path) -> tuple[Path, dict]:
+    """
+    Build a lightweight dataset view for RF-DETR DDP validation.
+
+    Upstream RF-DETR reports DDP validation hangs when validation/test COCO JSON
+    contains images without annotations. Keep the training split unchanged, but
+    filter empty validation/test images for Lightning's distributed evaluator.
+    """
+    safe_dataset_dir = source_dataset_dir.with_name(
+        f"{source_dataset_dir.name}_ddp_posval"
+    )
+    ready_marker = safe_dataset_dir / ".ready"
+    if ready_marker.exists():
+        with open(ready_marker, "r") as f:
+            return safe_dataset_dir, json.load(f)
+
+    if safe_dataset_dir.exists() or safe_dataset_dir.is_symlink():
+        if safe_dataset_dir.is_symlink():
+            safe_dataset_dir.unlink()
+        else:
+            shutil.rmtree(safe_dataset_dir)
+
+    safe_dataset_dir.mkdir(parents=True, exist_ok=True)
+
+    stats = {"source_dataset_dir": str(source_dataset_dir)}
+    for split in ("train", "valid", "test"):
+        src_split = source_dataset_dir / split
+        dst_split = safe_dataset_dir / split
+        if split == "train":
+            _link_or_copy_split(src_split, dst_split)
+            stats[split] = {"mode": "unchanged"}
+            continue
+
+        ann_stats = _filter_coco_to_positive_images(
+            src_split / "_annotations.coco.json",
+            dst_split,
+        )
+        for img in json.loads((dst_split / "_annotations.coco.json").read_text()).get("images", []):
+            src_file = src_split / img["file_name"]
+            dst_file = dst_split / img["file_name"]
+            _link_or_copy_file(src_file, dst_file)
+        stats[split] = ann_stats
+
+    with open(ready_marker, "w") as f:
+        json.dump(stats, f, indent=2)
+    return safe_dataset_dir, stats
 
 
 def get_model_config_class(variant: str):
@@ -523,6 +643,33 @@ def main(config_path: str, ssl_backbone_path: str | None,
     output_dir = Path(ckpt_cfg["output_dir"]) / final_run_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    training_dataset_dir = Path(dataset_dir)
+    ddp_safe_val_stats = None
+    lightning_val_enabled = (
+        limit_val_batches != 0
+        and int(train_cfg.get("eval_interval", 0) or 0) > 0
+    )
+    if distributed and lightning_val_enabled:
+        safe_dataset_dir = training_dataset_dir.with_name(
+            f"{training_dataset_dir.name}_ddp_posval"
+        )
+        ready_marker = safe_dataset_dir / ".ready"
+        if _is_rank_zero():
+            training_dataset_dir, ddp_safe_val_stats = _prepare_ddp_safe_val_dataset(
+                training_dataset_dir
+            )
+            print(
+                "[DDP] RF-DETR validation dataset uses positive-only valid/test "
+                f"annotations: {training_dataset_dir}"
+            )
+            print(f"[DDP] DDP-safe validation stats: {ddp_safe_val_stats}")
+        else:
+            print(f"[Rank {rank}] Waiting for DDP-safe validation dataset...")
+            _wait_for_path(ready_marker)
+            training_dataset_dir = safe_dataset_dir
+            with open(ready_marker, "r") as f:
+                ddp_safe_val_stats = json.load(f)
+
     # Initialize model for backbone injection
     pretrain_weights_path = None
     ModelClass = get_model_class(model_cfg["variant"])
@@ -559,7 +706,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
 
     # Build TrainConfig with all parameters
     train_config_kwargs = {
-        "dataset_dir": dataset_dir,
+        "dataset_dir": str(training_dataset_dir),
         "epochs": train_cfg["epochs"],
         "batch_size": train_cfg["batch_size"],
         "grad_accum_steps": train_cfg["grad_accum_steps"],
@@ -639,6 +786,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
         print(f"  Warmup epochs: {train_cfg.get('warmup_epochs', 0)}")
         print(f"  Output: {output_dir}")
         print(f"  W&B run: {final_run_name}")
+        if Path(dataset_dir) != training_dataset_dir:
+            print(f"  Source dataset: {dataset_dir}")
+            print(f"  Training dataset: {training_dataset_dir}")
         if distributed:
             ddp_fields = {
                 k: train_config_kwargs[k]
@@ -813,6 +963,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
             "warmup_epochs": train_cfg.get("warmup_epochs", 0),
             "data_fraction": data_fraction,
+            "source_dataset_dir": dataset_dir,
+            "training_dataset_dir": str(training_dataset_dir),
+            "ddp_safe_val_stats": ddp_safe_val_stats,
             "training_time_minutes": round(total_time / 60, 2),
             "output_dir": str(output_dir),
         }

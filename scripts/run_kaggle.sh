@@ -152,6 +152,7 @@ if [ "$RUN_DDP" -eq 1 ]; then
             TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
         fi
         echo "RF-DETR fine-tuning: DDP + Lightning validation (${TOTAL_GPUS} GPUs, COCO val per epoch, grad_accum_steps=1, workers/rank=2)"
+        echo "DDP validation safety: RF-DETR Lightning val/test annotations will exclude empty images; standalone RSNA eval still uses the full split."
         if [ "$RUN_DDP_RSNA" -eq 1 ]; then
             echo "DDP RSNA callback: enabled (experimental)"
         else
