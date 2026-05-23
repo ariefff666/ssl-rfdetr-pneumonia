@@ -22,6 +22,8 @@
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --epochs 2  # DDP + RF-DETR val per epoch
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --ddp-full-val --epochs 2  # DDP-safe val + standalone full RSNA
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-val-with-negatives --epochs 2  # Experimental full Lightning val incl. negatives
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-standalone-eval-interval 5  # Experimental rank-0 full eval every 5 epochs
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-zero-empty-map --epochs 2  # Experimental full Lightning val + zero-empty MAP patch
 #   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-eval-after --epochs 2  # DDP train + standalone eval
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
@@ -41,9 +43,12 @@ RUN_DDP=0
 RUN_DDP_VALIDATE=0
 RUN_DDP_FULL_VAL=0
 RUN_DDP_VAL_WITH_NEGATIVES=0
+RUN_DDP_ZERO_EMPTY_MAP=0
 RUN_DDP_EVAL_AFTER=0
 RUN_DDP_RSNA=0
 DDP_VAL_FRACTION=""
+DDP_STANDALONE_EVAL_INTERVAL="${DDP_STANDALONE_EVAL_INTERVAL:-0}"
+DDP_STANDALONE_EVAL_SPLITS="${DDP_STANDALONE_EVAL_SPLITS:-valid}"
 OVERRIDE_EPOCHS=""
 RUN_MODE="all"
 while [ "$#" -gt 0 ]; do
@@ -67,6 +72,29 @@ while [ "$#" -gt 0 ]; do
             RUN_DDP_VALIDATE=1
             RUN_DDP_VAL_WITH_NEGATIVES=1
             RUN_DDP_EVAL_AFTER=1
+            ;;
+        --ddp-zero-empty-map)
+            RUN_DDP_VALIDATE=1
+            RUN_DDP_VAL_WITH_NEGATIVES=1
+            RUN_DDP_ZERO_EMPTY_MAP=1
+            RUN_DDP_EVAL_AFTER=1
+            ;;
+        --ddp-standalone-eval-interval)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --ddp-standalone-eval-interval"
+                exit 1
+            fi
+            DDP_STANDALONE_EVAL_INTERVAL="$1"
+            RUN_DDP_EVAL_AFTER=1
+            ;;
+        --ddp-standalone-eval-splits)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --ddp-standalone-eval-splits"
+                exit 1
+            fi
+            DDP_STANDALONE_EVAL_SPLITS="$1"
             ;;
         --ddp-eval-after)
             RUN_DDP_EVAL_AFTER=1
@@ -112,6 +140,11 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if ! [[ "${DDP_STANDALONE_EVAL_INTERVAL}" =~ ^[0-9]+$ ]]; then
+    echo "Invalid --ddp-standalone-eval-interval: ${DDP_STANDALONE_EVAL_INTERVAL}. Use a non-negative integer."
+    exit 1
+fi
 
 FRAC_PCT=$(python3 -c "print(int(float('${FRACTION}') * 100))")
 echo "============================================================"
@@ -162,6 +195,9 @@ if [ "$RUN_DDP" -eq 1 ]; then
         TRAIN_EXTRA_ARGS+=(--eval-interval 1)
         if [ "$RUN_DDP_VAL_WITH_NEGATIVES" -eq 1 ]; then
             TRAIN_EXTRA_ARGS+=(--ddp-val-with-negatives --rsna-eval-interval 0)
+            if [ "$RUN_DDP_ZERO_EMPTY_MAP" -eq 1 ]; then
+                TRAIN_EXTRA_ARGS+=(--ddp-map-zero-update)
+            fi
         elif [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
             TRAIN_EXTRA_ARGS+=(--ddp-full-val --rsna-eval-interval 0)
         elif [ "$RUN_DDP_RSNA" -eq 0 ]; then
@@ -170,7 +206,10 @@ if [ "$RUN_DDP" -eq 1 ]; then
         if [ -n "$DDP_VAL_FRACTION" ]; then
             TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
         fi
-        if [ "$RUN_DDP_VAL_WITH_NEGATIVES" -eq 1 ]; then
+        if [ "$RUN_DDP_ZERO_EMPTY_MAP" -eq 1 ]; then
+            echo "RF-DETR fine-tuning: DDP EXPERIMENT + full Lightning validation with zero-empty MAP patch (${TOTAL_GPUS} GPUs)"
+            echo "DDP validation experiment: valid/test include negative no-annotation images; RF-DETR COCO callback is monkey-patched to emit zero-length MAP entries while keeping torchmetrics sync enabled."
+        elif [ "$RUN_DDP_VAL_WITH_NEGATIVES" -eq 1 ]; then
             echo "RF-DETR fine-tuning: DDP EXPERIMENT + full Lightning validation (${TOTAL_GPUS} GPUs, valid/test include negative no-annotation images)"
             echo "DDP validation experiment: sync_on_compute is patched off for MAP metrics; RSNA per-epoch callback is disabled to isolate RF-DETR validation."
         elif [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
@@ -199,6 +238,13 @@ if [ "$RUN_DDP" -eq 1 ]; then
     fi
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
+fi
+if [ "${DDP_STANDALONE_EVAL_INTERVAL}" -gt 0 ]; then
+    TRAIN_EXTRA_ARGS+=(
+        --standalone-eval-interval "${DDP_STANDALONE_EVAL_INTERVAL}"
+        --standalone-eval-splits "${DDP_STANDALONE_EVAL_SPLITS}"
+    )
+    echo "Standalone full RSNA/COCO-style eval during training: every ${DDP_STANDALONE_EVAL_INTERVAL} epoch(s), splits=${DDP_STANDALONE_EVAL_SPLITS}"
 fi
 if [ -n "$OVERRIDE_EPOCHS" ]; then
     TRAIN_EXTRA_ARGS+=(--epochs "${OVERRIDE_EPOCHS}")

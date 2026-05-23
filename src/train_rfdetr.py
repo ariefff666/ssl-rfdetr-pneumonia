@@ -36,6 +36,8 @@ Usage:
 """
 
 import argparse
+import contextlib
+import gc
 import json
 import logging
 import os
@@ -43,6 +45,7 @@ import re
 import shutil
 import sys
 import time
+import types
 import warnings
 from pathlib import Path
 
@@ -645,7 +648,10 @@ def main(config_path: str, ssl_backbone_path: str | None,
          num_sanity_val_steps: int | None = None,
          limit_val_batches: float | None = None,
          ddp_full_val: bool = False,
-         ddp_val_with_negatives: bool = False) -> None:
+         ddp_val_with_negatives: bool = False,
+         ddp_map_zero_update: bool = False,
+         standalone_eval_interval: int = 0,
+         standalone_eval_splits: str = "valid") -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
@@ -730,6 +736,25 @@ def main(config_path: str, ssl_backbone_path: str | None,
     ddp_val_with_negatives_enabled = (
         distributed and lightning_val_enabled and ddp_val_with_negatives
     )
+    ddp_map_zero_update_enabled = (
+        distributed and lightning_val_enabled and ddp_map_zero_update
+    )
+    standalone_eval_interval = max(0, int(standalone_eval_interval or 0))
+    standalone_eval_split_list = [
+        split.strip()
+        for split in str(standalone_eval_splits or "valid").split(",")
+        if split.strip()
+    ]
+    invalid_standalone_splits = [
+        split for split in standalone_eval_split_list if split not in {"valid", "test"}
+    ]
+    if invalid_standalone_splits:
+        raise ValueError(
+            "Invalid standalone eval split(s): "
+            f"{invalid_standalone_splits}. Use valid, test, or valid,test."
+        )
+    if not standalone_eval_split_list:
+        standalone_eval_split_list = ["valid"]
     if distributed and lightning_val_enabled and not ddp_val_with_negatives_enabled:
         safe_dataset_dir = training_dataset_dir.with_name(
             f"{training_dataset_dir.name}_ddp_posval"
@@ -758,15 +783,29 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 "Phase 3 for full RSNA and COCO-style evaluation with negatives."
             )
     elif ddp_val_with_negatives_enabled and _is_rank_zero():
-        print(
-            "[DDP] EXPERIMENT: Lightning validation uses the original valid/test "
-            "splits including negative/no-annotation images. MAP metrics are "
-            "patched with sync_on_compute=False to test whether this avoids "
-            "the previous validation deadlock."
-        )
+        if ddp_map_zero_update_enabled:
+            print(
+                "[DDP] EXPERIMENT: Lightning validation uses the original valid/test "
+                "splits including negative/no-annotation images. RF-DETR COCO "
+                "metrics will be patched to emit zero-length target/prediction "
+                "entries for empty images while leaving torchmetrics sync enabled."
+            )
+        else:
+            print(
+                "[DDP] EXPERIMENT: Lightning validation uses the original valid/test "
+                "splits including negative/no-annotation images. MAP metrics are "
+                "patched with sync_on_compute=False to test whether this avoids "
+                "the previous validation deadlock."
+            )
     elif ddp_full_val_enabled and _is_rank_zero():
         print(
             "[DDP] Full validation requested, but Lightning validation is disabled."
+        )
+    if ddp_map_zero_update_enabled and not ddp_val_with_negatives_enabled and _is_rank_zero():
+        print(
+            "[DDP] WARNING: --ddp-map-zero-update is enabled without "
+            "--ddp-val-with-negatives. The validation split may still be the "
+            "positive-only safety split, so the empty-image patch may not be exercised."
         )
 
     # Initialize model for backbone injection
@@ -1045,6 +1084,149 @@ def main(config_path: str, ssl_backbone_path: str | None,
         def on_train_epoch_end(self, trainer, pl_module):
             self._check_space(trainer, f"train_epoch_{trainer.current_epoch}_end")
 
+    class StandaloneFullEvalCallback(Callback):
+        """Run the standalone RSNA/COCO-style evaluator from rank 0 every N epochs."""
+
+        def __init__(
+            self,
+            dataset_dir: str,
+            output_dir: Path,
+            run_name: str,
+            interval: int,
+            splits: list[str],
+            box_resize_factor: float = 0.875,
+        ):
+            self.dataset_dir = str(dataset_dir)
+            self.output_dir = Path(output_dir) / "standalone_eval"
+            self.temp_dir = self.output_dir / "tmp"
+            self.run_name = run_name
+            self.interval = max(1, int(interval))
+            self.splits = list(splits)
+            self.box_resize_factor = box_resize_factor
+
+        def _should_run(self, trainer) -> bool:
+            epoch = int(getattr(trainer, "current_epoch", 0)) + 1
+            max_epochs = getattr(trainer, "max_epochs", None)
+            is_last_epoch = isinstance(max_epochs, int) and max_epochs > 0 and epoch >= max_epochs
+            return epoch % self.interval == 0 or is_last_epoch
+
+        def _barrier(self, trainer, name: str) -> None:
+            if int(getattr(trainer, "world_size", 1) or 1) <= 1:
+                return
+            strategy = getattr(trainer, "strategy", None)
+            if strategy is not None and hasattr(strategy, "barrier"):
+                strategy.barrier(name)
+                return
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+
+        def _save_temp_checkpoint(self, pl_module, epoch: int) -> Path:
+            self.temp_dir.mkdir(parents=True, exist_ok=True)
+            state_dict = pl_module.state_dict()
+            model_state = {
+                k.replace("model.", "", 1): v.detach().cpu()
+                for k, v in state_dict.items()
+                if k.startswith("model.")
+            }
+            if not model_state:
+                model = getattr(pl_module, "model", None)
+                if model is None or not hasattr(model, "state_dict"):
+                    raise RuntimeError("Could not extract RF-DETR model state for standalone eval.")
+                model_state = {
+                    k: v.detach().cpu()
+                    for k, v in model.state_dict().items()
+                }
+            path = self.temp_dir / f"epoch_{epoch:04d}_rank0.pth"
+            torch.save({"model": model_state}, path)
+            return path
+
+        def _log_metrics(self, trainer, split: str, results: dict, epoch: int) -> None:
+            summary = results.get("summary", {})
+            coco = results.get("coco", summary.get("coco", {}))
+            metric_map = {
+                f"standalone/{split}/rsna_mAP": summary.get("rsna_score"),
+                f"standalone/{split}/rsna_mAP_pos": summary.get("rsna_score_pos"),
+                f"standalone/{split}/rsna_mAP_neg": summary.get("rsna_score_neg"),
+                f"standalone/{split}/rsna_conf": summary.get("best_conf_threshold"),
+                f"standalone/{split}/coco_mAP_50_95": coco.get("map_50_95"),
+                f"standalone/{split}/coco_mAP_50": coco.get("map_50"),
+                f"standalone/{split}/coco_mAP_75": coco.get("map_75"),
+                f"standalone/{split}/coco_mAR_500": coco.get("mar_500"),
+                f"standalone/{split}/coco_F1": coco.get("f1"),
+                f"standalone/{split}/coco_precision": coco.get("precision"),
+                f"standalone/{split}/coco_recall": coco.get("recall"),
+            }
+            clean_metrics = {
+                key: float(value)
+                for key, value in metric_map.items()
+                if value is not None
+            }
+            if getattr(trainer, "logger", None) is not None and clean_metrics:
+                trainer.logger.log_metrics(clean_metrics, step=trainer.global_step)
+            for key, value in clean_metrics.items():
+                trainer.callback_metrics[key] = torch.tensor(value)
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            out_path = self.output_dir / f"epoch_{epoch:04d}_{split}.json"
+            model_name = f"{self.run_name}_epoch{epoch:04d}"
+            results["model_name"] = model_name
+            results["checkpoint"] = f"temporary_rank0_epoch_{epoch:04d}"
+            if "summary" in results:
+                results["summary"]["model_name"] = model_name
+                results["summary"]["checkpoint"] = results["checkpoint"]
+            if "positive_best" in results and "summary" in results["positive_best"]:
+                results["positive_best"]["summary"]["model_name"] = model_name
+                results["positive_best"]["summary"]["checkpoint"] = results["checkpoint"]
+            with open(out_path, "w") as f:
+                json.dump(results, f, indent=2)
+            print(
+                f"[StandaloneEval] Epoch {epoch} {split}: "
+                f"RSNA={summary.get('rsna_score', 0.0):.4f}, "
+                f"COCO mAP50:95={coco.get('map_50_95', 0.0):.4f} -> {out_path}"
+            )
+
+        def on_train_epoch_end(self, trainer, pl_module):
+            if not self._should_run(trainer):
+                return
+
+            epoch = int(getattr(trainer, "current_epoch", 0)) + 1
+            error = None
+            temp_ckpt = None
+            if trainer.is_global_zero:
+                try:
+                    from src.evaluate_rsna import evaluate_rsna, load_model
+
+                    print(
+                        f"[StandaloneEval] Epoch {epoch}: running full-split "
+                        f"standalone evaluation for splits={','.join(self.splits)}"
+                    )
+                    temp_ckpt = self._save_temp_checkpoint(pl_module, epoch)
+                    eval_model = load_model(temp_ckpt)
+                    for split in self.splits:
+                        results = evaluate_rsna(
+                            eval_model,
+                            self.dataset_dir,
+                            split=split,
+                            conf_threshold=0.01,
+                            box_resize_factor=self.box_resize_factor,
+                        )
+                        if results is None:
+                            raise RuntimeError(f"Standalone evaluator returned no results for split={split}.")
+                        self._log_metrics(trainer, split, results, epoch)
+                    del eval_model
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception as exc:
+                    error = exc
+                    print(f"[StandaloneEval] ERROR at epoch {epoch}: {exc}")
+                finally:
+                    if temp_ckpt is not None:
+                        with contextlib.suppress(FileNotFoundError):
+                            temp_ckpt.unlink()
+            self._barrier(trainer, f"standalone_eval_epoch_{epoch}")
+            if error is not None:
+                raise error
+
     class DDPMAPSyncPatchCallback(Callback):
         """Disable sync_on_compute on RF-DETR MAP metrics to avoid DDP validation stalls."""
 
@@ -1091,6 +1273,268 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 if hasattr(metric, "sync_on_compute"):
                     metric.sync_on_compute = sync_on_compute
 
+    class DDPZeroEmptyMAPUpdateCallback(Callback):
+        """Patch RF-DETR COCO validation so empty images still emit metric entries."""
+
+        def __init__(self):
+            self._patched_callbacks = []
+            self._patched_metric_updates = []
+            self._reported = False
+
+        def _device_from(self, preds=None, targets=None, pl_module=None):
+            for seq in (preds or [], targets or []):
+                if isinstance(seq, dict):
+                    seq = [seq]
+                for item in seq:
+                    if not isinstance(item, dict):
+                        continue
+                    for value in item.values():
+                        if isinstance(value, torch.Tensor):
+                            return value.device
+            if pl_module is not None and hasattr(pl_module, "device"):
+                return pl_module.device
+            return torch.device("cpu")
+
+        def _empty_pred(self, device):
+            return {
+                "boxes": torch.empty((0, 4), dtype=torch.float32, device=device),
+                "scores": torch.empty((0,), dtype=torch.float32, device=device),
+                "labels": torch.empty((0,), dtype=torch.long, device=device),
+            }
+
+        def _empty_target(self, device, orig_size=None, include_orig_size=True):
+            entry = {
+                "boxes": torch.empty((0, 4), dtype=torch.float32, device=device),
+                "labels": torch.empty((0,), dtype=torch.long, device=device),
+            }
+            if include_orig_size:
+                if orig_size is None:
+                    orig_size = torch.tensor([0, 0], dtype=torch.long, device=device)
+                elif not isinstance(orig_size, torch.Tensor):
+                    orig_size = torch.as_tensor(orig_size, dtype=torch.long, device=device)
+                else:
+                    orig_size = orig_size.to(device)
+                entry["orig_size"] = orig_size
+            return entry
+
+        def _extract_batch_targets(self, batch):
+            if isinstance(batch, (tuple, list)) and len(batch) >= 2 and isinstance(batch[1], list):
+                return batch[1]
+            return []
+
+        def _sanitize_prediction(self, pred, device):
+            if not isinstance(pred, dict):
+                return self._empty_pred(device)
+            entry = dict(pred)
+            boxes = entry.get("boxes")
+            if boxes is None or not isinstance(boxes, torch.Tensor) or boxes.numel() == 0:
+                entry["boxes"] = torch.empty((0, 4), dtype=torch.float32, device=device)
+            elif boxes.ndim == 1:
+                entry["boxes"] = boxes.reshape(-1, 4)
+            scores = entry.get("scores")
+            if scores is None or not isinstance(scores, torch.Tensor) or scores.numel() == 0:
+                entry["scores"] = torch.zeros(
+                    (entry["boxes"].shape[0],),
+                    dtype=torch.float32,
+                    device=entry["boxes"].device,
+                )
+            labels = entry.get("labels")
+            if labels is None or not isinstance(labels, torch.Tensor) or labels.numel() == 0:
+                entry["labels"] = torch.zeros(
+                    (entry["boxes"].shape[0],),
+                    dtype=torch.long,
+                    device=entry["boxes"].device,
+                )
+            else:
+                entry["labels"] = labels.to(dtype=torch.long)
+            return entry
+
+        def _sanitize_training_target(self, target, pred, batch_target, pl_module):
+            device = self._device_from([pred], [target, batch_target], pl_module)
+            source = target if isinstance(target, dict) else {}
+            if (not source or "orig_size" not in source) and isinstance(batch_target, dict):
+                source = {**batch_target, **source}
+            entry = dict(source)
+            orig_size = entry.get("orig_size", entry.get("size"))
+            boxes = entry.get("boxes")
+            if boxes is None or not isinstance(boxes, torch.Tensor) or boxes.numel() == 0:
+                entry["boxes"] = torch.empty((0, 4), dtype=torch.float32, device=device)
+            elif boxes.ndim == 1:
+                entry["boxes"] = boxes.reshape(-1, 4).to(device)
+            else:
+                entry["boxes"] = boxes.to(device)
+            labels = entry.get("labels")
+            if labels is None or not isinstance(labels, torch.Tensor) or labels.numel() == 0:
+                entry["labels"] = torch.zeros(
+                    (entry["boxes"].shape[0],),
+                    dtype=torch.long,
+                    device=device,
+                )
+            else:
+                entry["labels"] = labels.to(device=device, dtype=torch.long)
+            if orig_size is None:
+                orig_size = torch.tensor([0, 0], dtype=torch.long, device=device)
+            elif not isinstance(orig_size, torch.Tensor):
+                orig_size = torch.as_tensor(orig_size, dtype=torch.long, device=device)
+            else:
+                orig_size = orig_size.to(device)
+            entry["orig_size"] = orig_size
+            return entry
+
+        def _sanitize_metric_target(self, target, device):
+            if not isinstance(target, dict):
+                return self._empty_target(device, include_orig_size=False)
+            entry = dict(target)
+            boxes = entry.get("boxes")
+            if boxes is None or not isinstance(boxes, torch.Tensor) or boxes.numel() == 0:
+                entry["boxes"] = torch.empty((0, 4), dtype=torch.float32, device=device)
+            elif boxes.ndim == 1:
+                entry["boxes"] = boxes.reshape(-1, 4)
+            labels = entry.get("labels")
+            if labels is None or not isinstance(labels, torch.Tensor) or labels.numel() == 0:
+                entry["labels"] = torch.zeros(
+                    (entry["boxes"].shape[0],),
+                    dtype=torch.long,
+                    device=entry["boxes"].device,
+                )
+            else:
+                entry["labels"] = labels.to(dtype=torch.long)
+            return entry
+
+        def _sanitize_outputs(self, outputs, batch, pl_module):
+            if not isinstance(outputs, dict):
+                return outputs
+            results = list(outputs.get("results") or [])
+            targets = list(outputs.get("targets") or [])
+            batch_targets = self._extract_batch_targets(batch)
+            count = max(len(results), len(targets), len(batch_targets))
+            if count == 0:
+                return outputs
+
+            device = self._device_from(results, targets or batch_targets, pl_module)
+            results = [
+                self._sanitize_prediction(results[i] if i < len(results) else None, device)
+                for i in range(count)
+            ]
+            sanitized_targets = []
+            for i in range(count):
+                target = targets[i] if i < len(targets) else None
+                batch_target = batch_targets[i] if i < len(batch_targets) else None
+                sanitized_targets.append(
+                    self._sanitize_training_target(target, results[i], batch_target, pl_module)
+                )
+            patched = dict(outputs)
+            patched["results"] = results
+            patched["targets"] = sanitized_targets
+            return patched
+
+        def _sanitize_map_inputs(self, preds, targets):
+            preds = list(preds or [])
+            targets = list(targets or [])
+            count = max(len(preds), len(targets))
+            if count == 0:
+                device = torch.device("cpu")
+                return [self._empty_pred(device)], [self._empty_target(device, include_orig_size=False)]
+            device = self._device_from(preds, targets)
+            preds = [
+                self._sanitize_prediction(preds[i] if i < len(preds) else None, device)
+                for i in range(count)
+            ]
+            targets = [
+                self._sanitize_metric_target(targets[i] if i < len(targets) else None, device)
+                for i in range(count)
+            ]
+            return preds, targets
+
+        def _patch_metric_updates(self, trainer):
+            patched_now = []
+            patched_ids = {id(metric) for metric, _ in self._patched_metric_updates}
+            for callback in trainer.callbacks:
+                if "COCOEval" not in callback.__class__.__name__:
+                    continue
+                for attr in ("map_metric", "map_metric_ema"):
+                    metric = getattr(callback, attr, None)
+                    if metric is None or id(metric) in patched_ids or not hasattr(metric, "update"):
+                        continue
+                    original_update = metric.update
+
+                    def patched_update(metric_self, preds, targets, *args, _original=original_update, **kwargs):
+                        patched_preds, patched_targets = self._sanitize_map_inputs(preds, targets)
+                        return _original(patched_preds, patched_targets, *args, **kwargs)
+
+                    metric.update = types.MethodType(patched_update, metric)
+                    self._patched_metric_updates.append((metric, original_update))
+                    patched_ids.add(id(metric))
+                    patched_now.append(f"{callback.__class__.__name__}.{attr}.update")
+            return patched_now
+
+        def _patch_coco_callbacks(self, trainer):
+            patched_now = []
+            patched_ids = {id(callback) for callback, _, _ in self._patched_callbacks}
+            for callback in trainer.callbacks:
+                if "COCOEval" not in callback.__class__.__name__:
+                    continue
+                if id(callback) in patched_ids:
+                    continue
+
+                if hasattr(callback, "on_validation_batch_end"):
+                    original_val = callback.on_validation_batch_end
+
+                    def patched_val(cb_self, trainer, pl_module, outputs, batch, batch_idx, *args, _original=original_val, **kwargs):
+                        sanitized = self._sanitize_outputs(outputs, batch, pl_module)
+                        result = _original(trainer, pl_module, sanitized, batch, batch_idx, *args, **kwargs)
+                        self._patch_metric_updates(trainer)
+                        return result
+
+                    callback.on_validation_batch_end = types.MethodType(patched_val, callback)
+                    self._patched_callbacks.append((callback, "on_validation_batch_end", original_val))
+                    patched_now.append(f"{callback.__class__.__name__}.on_validation_batch_end")
+
+                if hasattr(callback, "on_test_batch_end"):
+                    original_test = callback.on_test_batch_end
+
+                    def patched_test(cb_self, trainer, pl_module, outputs, batch, batch_idx, *args, _original=original_test, **kwargs):
+                        sanitized = self._sanitize_outputs(outputs, batch, pl_module)
+                        result = _original(trainer, pl_module, sanitized, batch, batch_idx, *args, **kwargs)
+                        self._patch_metric_updates(trainer)
+                        return result
+
+                    callback.on_test_batch_end = types.MethodType(patched_test, callback)
+                    self._patched_callbacks.append((callback, "on_test_batch_end", original_test))
+                    patched_now.append(f"{callback.__class__.__name__}.on_test_batch_end")
+            return patched_now
+
+        def _patch(self, trainer):
+            patched = self._patch_coco_callbacks(trainer)
+            patched.extend(self._patch_metric_updates(trainer))
+            if patched and _is_rank_zero() and not self._reported:
+                self._reported = True
+                print(
+                    "[DDP] EXPERIMENT: patched RF-DETR COCO validation for "
+                    "zero-length empty-image MAP updates: " + ", ".join(patched)
+                )
+
+        def setup(self, trainer, pl_module, stage=None):
+            self._patch(trainer)
+
+        def on_fit_start(self, trainer, pl_module):
+            self._patch(trainer)
+
+        def on_validation_start(self, trainer, pl_module):
+            self._patch(trainer)
+
+        def on_validation_epoch_start(self, trainer, pl_module):
+            self._patch(trainer)
+
+        def on_test_start(self, trainer, pl_module):
+            self._patch(trainer)
+
+        def on_fit_end(self, trainer, pl_module):
+            for callback, attr, original in self._patched_callbacks:
+                setattr(callback, attr, original)
+            for metric, original in self._patched_metric_updates:
+                metric.update = original
+
     rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
     if ddp_val_with_negatives_enabled:
         if _is_rank_zero() and rsna_interval > 0:
@@ -1116,11 +1560,24 @@ def main(config_path: str, ssl_backbone_path: str | None,
         )
         trainer.callbacks.append(rsna_callback)
     if distributed and lightning_val_enabled:
-        trainer.callbacks.append(DDPMAPSyncPatchCallback())
+        if ddp_map_zero_update_enabled:
+            trainer.callbacks.append(DDPZeroEmptyMAPUpdateCallback())
+        else:
+            trainer.callbacks.append(DDPMAPSyncPatchCallback())
     if distributed:
         min_free_gb = int(os.environ.get("KAGGLE_MIN_FREE_GB", "4"))
         trainer.callbacks.append(KaggleDiskGuardCallback(output_dir, min_free_gb=min_free_gb))
     trainer.callbacks.append(EpochTimingCallback())
+    if standalone_eval_interval > 0:
+        trainer.callbacks.append(
+            StandaloneFullEvalCallback(
+                dataset_dir=dataset_dir,
+                output_dir=output_dir,
+                run_name=final_run_name,
+                interval=standalone_eval_interval,
+                splits=standalone_eval_split_list,
+            )
+        )
 
     if distributed and world_size > 1:
         effective_devices = world_size
@@ -1155,6 +1612,13 @@ def main(config_path: str, ssl_backbone_path: str | None,
             print("  DDP full validation: full metrics deferred to standalone Phase 3; Lightning val uses positive-only safety split")
         if ddp_val_with_negatives_enabled:
             print("  DDP validation experiment: Lightning val includes negative/no-annotation images")
+        if ddp_map_zero_update_enabled:
+            print("  DDP MAP zero-update experiment: enabled; torchmetrics sync_on_compute remains enabled")
+        if standalone_eval_interval > 0:
+            print(
+                "  Standalone full eval during training: "
+                f"every {standalone_eval_interval} epoch(s), splits={','.join(standalone_eval_split_list)}"
+            )
 
     # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
@@ -1193,6 +1657,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "limit_val_batches": limit_val_batches,
             "ddp_full_val": ddp_full_val_enabled,
             "ddp_val_with_negatives": ddp_val_with_negatives_enabled,
+            "ddp_map_zero_update": ddp_map_zero_update_enabled,
+            "standalone_eval_interval": standalone_eval_interval,
+            "standalone_eval_splits": standalone_eval_split_list,
             "removed_ddp_callbacks": removed_ddp_callbacks,
             "removed_lightning_checkpoint_callbacks": removed_lightning_checkpoint_callbacks,
             "lr": train_cfg.get("learning_rate"),
@@ -1259,6 +1726,20 @@ if __name__ == "__main__":
                             "valid/test splits including negative/no-annotation images. "
                             "Use only to test the MAP sync_on_compute=False patch."
                         ))
+    parser.add_argument("--ddp-map-zero-update", action="store_true",
+                        help=(
+                            "Experimental: with full Lightning DDP validation, patch "
+                            "RF-DETR COCO metrics so empty/no-annotation images still "
+                            "produce zero-length MAP entries. This leaves torchmetrics "
+                            "sync_on_compute enabled to test the zero-update workaround."
+                        ))
+    parser.add_argument("--standalone-eval-interval", type=int, default=0,
+                        help=(
+                            "Run standalone full-split RSNA/COCO-style evaluation from "
+                            "rank 0 every N training epochs. 0 disables it."
+                        ))
+    parser.add_argument("--standalone-eval-splits", type=str, default="valid",
+                        help="Comma-separated splits for standalone eval: valid, test, or valid,test.")
     args = parser.parse_args()
 
     main(
@@ -1281,4 +1762,7 @@ if __name__ == "__main__":
         limit_val_batches=args.limit_val_batches,
         ddp_full_val=args.ddp_full_val,
         ddp_val_with_negatives=args.ddp_val_with_negatives,
+        ddp_map_zero_update=args.ddp_map_zero_update,
+        standalone_eval_interval=args.standalone_eval_interval,
+        standalone_eval_splits=args.standalone_eval_splits,
     )
