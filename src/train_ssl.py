@@ -126,6 +126,12 @@ def sync_gradients(params: list[torch.nn.Parameter]) -> None:
         return
     world_size = dist.get_world_size()
     max_bucket_numel = 10_000_000
+    has_grad = torch.tensor(
+        [1 if param.grad is not None else 0 for param in params],
+        device=params[0].device,
+        dtype=torch.int32,
+    )
+    dist.all_reduce(has_grad, op=dist.ReduceOp.SUM)
 
     def flush(bucket: list[torch.Tensor]) -> None:
         if not bucket:
@@ -141,9 +147,11 @@ def sync_gradients(params: list[torch.nn.Parameter]) -> None:
 
     buckets: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     bucket_sizes: dict[tuple[torch.device, torch.dtype], int] = {}
-    for param in params:
-        if param.grad is None:
+    for idx, param in enumerate(params):
+        if has_grad[idx].item() == 0:
             continue
+        if param.grad is None:
+            param.grad = torch.zeros_like(param)
         grad = param.grad.detach()
         key = (grad.device, grad.dtype)
         bucket = buckets.setdefault(key, [])
@@ -391,29 +399,35 @@ def main(
             # Update teacher EMA
             model.update_teacher(momentum=momentum_schedule[epoch])
 
-            # Track metrics
+            # Track metrics. Every rank must enter distributed collectives in
+            # the same order; do not put distributed_mean inside rank-0 blocks.
             reduced_loss = distributed_mean(loss)
-            tracker.update("loss", reduced_loss.item())
-            progress.set_postfix({"loss": f"{reduced_loss.item():.4f}", "lr": f"{lr_schedule[epoch]:.6f}"})
+            loss_value = reduced_loss.item()
+            tracker.update("loss", loss_value)
+            progress.set_postfix({"loss": f"{loss_value:.4f}", "lr": f"{lr_schedule[epoch]:.6f}"})
+
+            should_log = (global_step + 1) % log_every == 0
+            teacher_entropy = None
+            student_entropy = None
+            if should_log and model.criterion.last_teacher_entropy is not None:
+                teacher_entropy = distributed_mean(model.criterion.last_teacher_entropy).item()
+            if should_log and model.criterion.last_student_entropy is not None:
+                student_entropy = distributed_mean(model.criterion.last_student_entropy).item()
 
             # Log to W&B periodically
-            if is_main_process(rank) and (global_step + 1) % log_every == 0:
+            if is_main_process(rank) and should_log:
                 metrics = {
-                    "ssl/loss": loss.item(),
-                    "ssl/loss_global": reduced_loss.item(),
+                    "ssl/loss": loss_value,
+                    "ssl/loss_global": loss_value,
                     "ssl/learning_rate": lr_schedule[epoch],
                     "ssl/teacher_momentum": momentum_schedule[epoch],
                     "ssl/epoch": epoch + 1,
                     "ssl/center_norm": model.criterion.center.norm().item(),
                 }
-                if model.criterion.last_teacher_entropy is not None:
-                    metrics["ssl/teacher_entropy"] = distributed_mean(
-                        model.criterion.last_teacher_entropy
-                    ).item()
-                if model.criterion.last_student_entropy is not None:
-                    metrics["ssl/student_entropy"] = distributed_mean(
-                        model.criterion.last_student_entropy
-                    ).item()
+                if teacher_entropy is not None:
+                    metrics["ssl/teacher_entropy"] = teacher_entropy
+                if student_entropy is not None:
+                    metrics["ssl/student_entropy"] = student_entropy
                 log_metrics(metrics, step=global_step)
 
         # End of epoch

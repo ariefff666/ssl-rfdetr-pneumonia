@@ -150,15 +150,15 @@ class DINOLoss(nn.Module):
         """Update the running mean (center) of teacher outputs."""
         teacher_cat = torch.cat(teacher_output, dim=0)
         batch_center_sum = teacher_cat.sum(dim=0, keepdim=True)
-        batch_count = torch.tensor(
-            [teacher_cat.shape[0]],
-            dtype=batch_center_sum.dtype,
-            device=batch_center_sum.device,
-        )
+        batch_count = batch_center_sum.new_tensor([teacher_cat.shape[0]])
 
         if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(batch_center_sum, op=dist.ReduceOp.SUM)
-            dist.all_reduce(batch_count, op=dist.ReduceOp.SUM)
+            # Keep center synchronization as one collective so no rank can
+            # interleave the 65536-dim center reduction with scalar log metrics.
+            packed = torch.cat([batch_center_sum.flatten(), batch_count])
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            batch_center_sum = packed[:-1].view_as(batch_center_sum)
+            batch_count = packed[-1:]
 
         batch_center = batch_center_sum / batch_count.clamp_min(1.0)
         self.center.mul_(self.center_momentum).add_(batch_center, alpha=1 - self.center_momentum)
