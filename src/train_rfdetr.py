@@ -274,6 +274,30 @@ def _prepare_ddp_safe_val_dataset(source_dataset_dir: Path) -> tuple[Path, dict]
     return safe_dataset_dir, stats
 
 
+def _remove_ddp_unsafe_rfdetr_callbacks(trainer) -> list[str]:
+    """Remove RF-DETR validation callbacks that are unsafe with empty GT images in DDP."""
+    removed = []
+    kept_callbacks = []
+    unsafe_names = {
+        "COCOEvalCallback",
+        "RFDETREarlyStopping",
+        "BestModelCallback",
+    }
+    unsafe_name_parts = ("COCOEval", "EarlyStopping", "BestModel")
+
+    for callback in trainer.callbacks:
+        callback_name = callback.__class__.__name__
+        if callback_name in unsafe_names or any(part in callback_name for part in unsafe_name_parts):
+            removed.append(callback_name)
+        else:
+            kept_callbacks.append(callback)
+
+    if removed:
+        trainer.callbacks = kept_callbacks
+
+    return removed
+
+
 def get_model_config_class(variant: str):
     """Get the RF-DETR config class for the given variant."""
     from rfdetr.config import (
@@ -595,7 +619,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
          rsna_eval_interval: int | None = None,
          eval_interval: int | None = None,
          num_sanity_val_steps: int | None = None,
-         limit_val_batches: float | None = None) -> None:
+         limit_val_batches: float | None = None,
+         ddp_full_val: bool = False) -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
@@ -676,7 +701,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
         limit_val_batches != 0
         and int(train_cfg.get("eval_interval", 0) or 0) > 0
     )
-    if distributed and lightning_val_enabled:
+    ddp_full_val_enabled = distributed and lightning_val_enabled and ddp_full_val
+    if distributed and lightning_val_enabled and not ddp_full_val_enabled:
         safe_dataset_dir = training_dataset_dir.with_name(
             f"{training_dataset_dir.name}_ddp_posval"
         )
@@ -696,6 +722,12 @@ def main(config_path: str, ssl_backbone_path: str | None,
             training_dataset_dir = safe_dataset_dir
             with open(ready_marker, "r") as f:
                 ddp_safe_val_stats = json.load(f)
+    elif ddp_full_val_enabled and _is_rank_zero():
+        print(
+            "[DDP] Full validation mode: using original valid/test splits with "
+            "negative images. RF-DETR COCO validation callbacks will be removed; "
+            "manual COCO metrics and RSNA will be logged per epoch."
+        )
 
     # Initialize model for backbone injection
     pretrain_weights_path = None
@@ -858,6 +890,20 @@ def main(config_path: str, ssl_backbone_path: str | None,
         trainer_kwargs["limit_val_batches"] = limit_val_batches
 
     trainer = build_trainer(train_config, model_config, **trainer_kwargs)
+    removed_ddp_callbacks = []
+    if ddp_full_val_enabled:
+        removed_ddp_callbacks = _remove_ddp_unsafe_rfdetr_callbacks(trainer)
+        if _is_rank_zero():
+            if removed_ddp_callbacks:
+                print(
+                    "[DDP] Removed RF-DETR callbacks for full validation: "
+                    f"{', '.join(removed_ddp_callbacks)}"
+                )
+            else:
+                print(
+                    "[DDP] Full validation requested; no RF-DETR COCO/early-stop "
+                    "callbacks were found to remove."
+                )
 
     class EpochTimingCallback(Callback):
         """Log train/validation wall time so single-GPU vs DDP runs are comparable."""
@@ -911,11 +957,16 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 print(f"[Timing] validation epoch {trainer.current_epoch}: {elapsed:.1f}s")
 
     rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
+    if ddp_full_val_enabled and rsna_interval <= 0:
+        rsna_interval = 1
+        if _is_rank_zero():
+            print("[DDP] Full validation requires RSNA metrics; forcing rsna_eval_interval=1.")
     if rsna_interval > 0:
         rsna_callback = RSNAEvalCallback(
             dataset_dir=dataset_dir,
             eval_interval=rsna_interval,
             box_resize_factor=0.875,
+            coco_metrics=ddp_full_val_enabled,
         )
         trainer.callbacks.append(rsna_callback)
     trainer.callbacks.append(EpochTimingCallback())
@@ -949,6 +1000,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
             print(f"  RSNA Eval: enabled every {rsna_interval} epoch(s)")
         else:
             print("  RSNA Eval: disabled")
+        if ddp_full_val_enabled:
+            print("  DDP full validation: enabled (full valid/test split, manual COCO + RSNA metrics)")
 
     # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
@@ -985,6 +1038,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "eval_interval": train_cfg.get("eval_interval"),
             "num_sanity_val_steps": num_sanity_val_steps,
             "limit_val_batches": limit_val_batches,
+            "ddp_full_val": ddp_full_val_enabled,
+            "removed_ddp_callbacks": removed_ddp_callbacks,
             "lr": train_cfg.get("learning_rate"),
             "lr_encoder": train_cfg.get("lr_encoder"),
             "lr_scheduler": train_cfg.get("lr_scheduler", "step"),
@@ -1038,6 +1093,11 @@ if __name__ == "__main__":
                         help="Lightning sanity validation steps override; use 0 for DDP timing tests.")
     parser.add_argument("--limit-val-batches", type=float, default=None,
                         help="Lightning validation batch limit; use 0 to skip validation for timing tests.")
+    parser.add_argument("--ddp-full-val", action="store_true",
+                        help=(
+                            "DDP validation mode that keeps negative/no-annotation images. "
+                            "Removes RF-DETR COCO validation callbacks and relies on RSNA callback metrics."
+                        ))
     args = parser.parse_args()
 
     main(
@@ -1058,4 +1118,5 @@ if __name__ == "__main__":
         eval_interval=args.eval_interval,
         num_sanity_val_steps=args.num_sanity_val_steps,
         limit_val_batches=args.limit_val_batches,
+        ddp_full_val=args.ddp_full_val,
     )
