@@ -644,7 +644,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
          eval_interval: int | None = None,
          num_sanity_val_steps: int | None = None,
          limit_val_batches: float | None = None,
-         ddp_full_val: bool = False) -> None:
+         ddp_full_val: bool = False,
+         ddp_val_with_negatives: bool = False) -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
@@ -726,7 +727,10 @@ def main(config_path: str, ssl_backbone_path: str | None,
         and int(train_cfg.get("eval_interval", 0) or 0) > 0
     )
     ddp_full_val_enabled = distributed and lightning_val_enabled and ddp_full_val
-    if distributed and lightning_val_enabled:
+    ddp_val_with_negatives_enabled = (
+        distributed and lightning_val_enabled and ddp_val_with_negatives
+    )
+    if distributed and lightning_val_enabled and not ddp_val_with_negatives_enabled:
         safe_dataset_dir = training_dataset_dir.with_name(
             f"{training_dataset_dir.name}_ddp_posval"
         )
@@ -753,6 +757,13 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 "validation on the DDP-safe positive-only split; use standalone "
                 "Phase 3 for full RSNA and COCO-style evaluation with negatives."
             )
+    elif ddp_val_with_negatives_enabled and _is_rank_zero():
+        print(
+            "[DDP] EXPERIMENT: Lightning validation uses the original valid/test "
+            "splits including negative/no-annotation images. MAP metrics are "
+            "patched with sync_on_compute=False to test whether this avoids "
+            "the previous validation deadlock."
+        )
     elif ddp_full_val_enabled and _is_rank_zero():
         print(
             "[DDP] Full validation requested, but Lightning validation is disabled."
@@ -1081,7 +1092,14 @@ def main(config_path: str, ssl_backbone_path: str | None,
                     metric.sync_on_compute = sync_on_compute
 
     rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
-    if ddp_full_val_enabled:
+    if ddp_val_with_negatives_enabled:
+        if _is_rank_zero() and rsna_interval > 0:
+            print(
+                "[DDP] Per-epoch RSNA callback disabled in --ddp-val-with-negatives "
+                "to isolate RF-DETR Lightning validation with negative images."
+            )
+        rsna_interval = 0
+    elif ddp_full_val_enabled:
         if _is_rank_zero() and rsna_interval > 0:
             print(
                 "[DDP] Per-epoch RSNA callback disabled in --ddp-full-val because "
@@ -1135,6 +1153,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
             print("  RSNA Eval: disabled")
         if ddp_full_val_enabled:
             print("  DDP full validation: full metrics deferred to standalone Phase 3; Lightning val uses positive-only safety split")
+        if ddp_val_with_negatives_enabled:
+            print("  DDP validation experiment: Lightning val includes negative/no-annotation images")
 
     # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
@@ -1172,6 +1192,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
             "num_sanity_val_steps": num_sanity_val_steps,
             "limit_val_batches": limit_val_batches,
             "ddp_full_val": ddp_full_val_enabled,
+            "ddp_val_with_negatives": ddp_val_with_negatives_enabled,
             "removed_ddp_callbacks": removed_ddp_callbacks,
             "removed_lightning_checkpoint_callbacks": removed_lightning_checkpoint_callbacks,
             "lr": train_cfg.get("learning_rate"),
@@ -1229,8 +1250,14 @@ if __name__ == "__main__":
                         help="Lightning validation batch limit; use 0 to skip validation for timing tests.")
     parser.add_argument("--ddp-full-val", action="store_true",
                         help=(
-                            "DDP validation mode that keeps negative/no-annotation images. "
-                            "Removes RF-DETR COCO validation callbacks and relies on RSNA callback metrics."
+                            "Keep Lightning DDP validation on the positive-only safety split, "
+                            "then run full valid/test metrics in standalone Phase 3."
+                        ))
+    parser.add_argument("--ddp-val-with-negatives", action="store_true",
+                        help=(
+                            "Experimental: run Lightning DDP validation on the original "
+                            "valid/test splits including negative/no-annotation images. "
+                            "Use only to test the MAP sync_on_compute=False patch."
                         ))
     args = parser.parse_args()
 
@@ -1253,4 +1280,5 @@ if __name__ == "__main__":
         num_sanity_val_steps=args.num_sanity_val_steps,
         limit_val_batches=args.limit_val_batches,
         ddp_full_val=args.ddp_full_val,
+        ddp_val_with_negatives=args.ddp_val_with_negatives,
     )

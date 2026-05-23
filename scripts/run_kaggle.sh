@@ -21,6 +21,7 @@
 #   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test, no Lightning val
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --epochs 2  # DDP + RF-DETR val per epoch
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --ddp-full-val --epochs 2  # DDP-safe val + standalone full RSNA
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-val-with-negatives --epochs 2  # Experimental full Lightning val incl. negatives
 #   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-eval-after --epochs 2  # DDP train + standalone eval
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
@@ -39,6 +40,7 @@ RUN_SSL_PRETRAIN=0
 RUN_DDP=0
 RUN_DDP_VALIDATE=0
 RUN_DDP_FULL_VAL=0
+RUN_DDP_VAL_WITH_NEGATIVES=0
 RUN_DDP_EVAL_AFTER=0
 RUN_DDP_RSNA=0
 DDP_VAL_FRACTION=""
@@ -59,6 +61,11 @@ while [ "$#" -gt 0 ]; do
             RUN_DDP_VALIDATE=1
             RUN_DDP_FULL_VAL=1
             RUN_DDP_RSNA=1
+            RUN_DDP_EVAL_AFTER=1
+            ;;
+        --ddp-val-with-negatives)
+            RUN_DDP_VALIDATE=1
+            RUN_DDP_VAL_WITH_NEGATIVES=1
             RUN_DDP_EVAL_AFTER=1
             ;;
         --ddp-eval-after)
@@ -153,7 +160,9 @@ if [ "$RUN_DDP" -eq 1 ]; then
     )
     if [ "$RUN_DDP_VALIDATE" -eq 1 ]; then
         TRAIN_EXTRA_ARGS+=(--eval-interval 1)
-        if [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
+        if [ "$RUN_DDP_VAL_WITH_NEGATIVES" -eq 1 ]; then
+            TRAIN_EXTRA_ARGS+=(--ddp-val-with-negatives --rsna-eval-interval 0)
+        elif [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
             TRAIN_EXTRA_ARGS+=(--ddp-full-val --rsna-eval-interval 0)
         elif [ "$RUN_DDP_RSNA" -eq 0 ]; then
             TRAIN_EXTRA_ARGS+=(--rsna-eval-interval 0)
@@ -161,7 +170,10 @@ if [ "$RUN_DDP" -eq 1 ]; then
         if [ -n "$DDP_VAL_FRACTION" ]; then
             TRAIN_EXTRA_ARGS+=(--limit-val-batches "${DDP_VAL_FRACTION}")
         fi
-        if [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
+        if [ "$RUN_DDP_VAL_WITH_NEGATIVES" -eq 1 ]; then
+            echo "RF-DETR fine-tuning: DDP EXPERIMENT + full Lightning validation (${TOTAL_GPUS} GPUs, valid/test include negative no-annotation images)"
+            echo "DDP validation experiment: sync_on_compute is patched off for MAP metrics; RSNA per-epoch callback is disabled to isolate RF-DETR validation."
+        elif [ "$RUN_DDP_FULL_VAL" -eq 1 ]; then
             echo "RF-DETR fine-tuning: DDP + safe Lightning validation (${TOTAL_GPUS} GPUs, positive-only val for RF-DETR tables, grad_accum_steps=1, workers/rank=2)"
             echo "DDP full validation: full no-annotation validation is unsafe inside Lightning DDP; use standalone Phase 3 for full RSNA + COCO-style metrics."
         else
