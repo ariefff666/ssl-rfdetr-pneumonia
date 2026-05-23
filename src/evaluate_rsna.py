@@ -19,6 +19,8 @@ Usage (standalone — no re-training needed):
 """
 
 import argparse
+import contextlib
+import io
 import json
 import sys
 from pathlib import Path
@@ -160,6 +162,132 @@ def score_predictions_at_threshold(all_preds: dict, all_gt: dict, conf_threshold
     }
 
 
+def _match_counts_at_iou(pred_boxes, gt_boxes, iou_threshold=0.5):
+    """Return TP/FP/FN for one image at one IoU threshold."""
+    if len(gt_boxes) == 0:
+        return 0, len(pred_boxes), 0
+    if len(pred_boxes) == 0:
+        return 0, 0, len(gt_boxes)
+
+    pred_sorted = sorted(pred_boxes, key=lambda x: x[4], reverse=True)
+    gt_matched = [False] * len(gt_boxes)
+    tp = 0
+    fp = 0
+
+    for pred in pred_sorted:
+        best_iou = 0.0
+        best_gt_idx = -1
+        for gt_idx, gt in enumerate(gt_boxes):
+            if gt_matched[gt_idx]:
+                continue
+            iou = compute_iou(pred[:4], gt[:4])
+            if iou > best_iou:
+                best_iou = iou
+                best_gt_idx = gt_idx
+
+        if best_iou >= iou_threshold and best_gt_idx >= 0:
+            tp += 1
+            gt_matched[best_gt_idx] = True
+        else:
+            fp += 1
+
+    fn = sum(1 for matched in gt_matched if not matched)
+    return tp, fp, fn
+
+
+def compute_coco_style_metrics(coco: dict, all_preds: dict, all_gt: dict,
+                               conf_thresholds: list[float]) -> dict:
+    """Compute standalone COCO-style bbox metrics on the full split."""
+    categories = coco.get("categories") or [{"id": 1, "name": "Lung Opacity"}]
+    category_id = categories[0].get("id", 1)
+    class_name = categories[0].get("name", "Lung Opacity")
+
+    coco_results = []
+    for img in coco.get("images", []):
+        img_id = img["id"]
+        for pred in all_preds.get(img_id, []):
+            x1, y1, x2, y2, score = pred
+            w = max(0.0, float(x2) - float(x1))
+            h = max(0.0, float(y2) - float(y1))
+            if w <= 0 or h <= 0:
+                continue
+            coco_results.append({
+                "image_id": img_id,
+                "category_id": category_id,
+                "bbox": [float(x1), float(y1), w, h],
+                "score": float(score),
+            })
+
+    coco_metrics = {
+        "map_50_95": 0.0,
+        "map_50": 0.0,
+        "map_75": 0.0,
+        "mar_500": 0.0,
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "best_conf_threshold": 0.0,
+        "class_name": class_name,
+        "category_id": category_id,
+        "num_predictions": int(len(coco_results)),
+    }
+
+    if coco_results:
+        try:
+            from pycocotools.coco import COCO
+            from pycocotools.cocoeval import COCOeval
+
+            coco_gt = COCO()
+            coco_gt.dataset = {
+                "images": coco.get("images", []),
+                "annotations": coco.get("annotations", []),
+                "categories": categories,
+                "info": coco.get("info", {}),
+                "licenses": coco.get("licenses", []),
+            }
+            coco_gt.createIndex()
+            coco_dt = coco_gt.loadRes(coco_results)
+            evaluator = COCOeval(coco_gt, coco_dt, "bbox")
+            evaluator.params.imgIds = [img["id"] for img in coco.get("images", [])]
+            evaluator.params.catIds = [category_id]
+            evaluator.params.maxDets = [1, 10, 500]
+            with contextlib.redirect_stdout(io.StringIO()):
+                evaluator.evaluate()
+                evaluator.accumulate()
+                evaluator.summarize()
+            stats = evaluator.stats
+            coco_metrics.update({
+                "map_50_95": float(max(stats[0], 0.0)),
+                "map_50": float(max(stats[1], 0.0)),
+                "map_75": float(max(stats[2], 0.0)),
+                "mar_500": float(max(stats[8], 0.0)),
+            })
+        except Exception as exc:
+            coco_metrics["warning"] = f"COCOeval failed: {exc}"
+
+    for ct in conf_thresholds:
+        total_tp = total_fp = total_fn = 0
+        for img_id, gt_boxes in all_gt.items():
+            pred_boxes = [p for p in all_preds.get(img_id, []) if p[4] >= ct]
+            tp, fp, fn = _match_counts_at_iou(pred_boxes, gt_boxes, iou_threshold=0.5)
+            total_tp += tp
+            total_fp += fp
+            total_fn += fn
+
+        precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
+        recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+        if f1 > coco_metrics["f1"]:
+            coco_metrics.update({
+                "f1": float(f1),
+                "precision": float(precision),
+                "recall": float(recall),
+                "best_conf_threshold": float(ct),
+            })
+
+    return coco_metrics
+
+
 def load_model(checkpoint_path):
     """Load RF-DETR model from checkpoint (.pth or .ckpt)."""
     import torch
@@ -210,9 +338,12 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
     total = len(coco["images"])
     print(f"  Running inference on {total} images (split='{split}')...")
 
-    # Step 1: Cache ALL predictions at low threshold
-    all_preds = {}  # image_id -> list of [x1, y1, x2, y2, conf]
-    all_gt = {}     # image_id -> list of [x1, y1, x2, y2]
+    # Step 1: Cache ALL predictions at low threshold.
+    # all_preds uses RSNA shrunken boxes; all_preds_coco keeps raw boxes for
+    # COCO-style metrics comparable with detector validation.
+    all_preds = {}       # image_id -> list of [x1, y1, x2, y2, conf]
+    all_preds_coco = {}  # image_id -> list of [x1, y1, x2, y2, conf]
+    all_gt = {}          # image_id -> list of [x1, y1, x2, y2]
 
     for idx, img_info in enumerate(coco["images"]):
         if (idx + 1) % 500 == 0:
@@ -224,6 +355,7 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
         img_path = Path(dataset_dir) / split / img_info["file_name"]
         if not img_path.exists():
             all_preds[img_id] = []
+            all_preds_coco[img_id] = []
             continue
 
         try:
@@ -231,10 +363,12 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
             detections = model.predict(img, threshold=conf_threshold)
 
             pred_boxes = []
+            pred_boxes_coco = []
             if hasattr(detections, 'xyxy') and len(detections.xyxy) > 0:
                 for box, conf in zip(detections.xyxy, detections.confidence):
                     x1, y1, x2, y2 = box.tolist() if hasattr(box, 'tolist') else box
                     c = conf.item() if hasattr(conf, 'item') else float(conf)
+                    pred_boxes_coco.append([x1, y1, x2, y2, c])
                     # Apply box resizing (shrink boxes toward center)
                     if box_resize_factor != 1.0:
                         cx = (x1 + x2) / 2
@@ -245,8 +379,10 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
                         x2, y2 = cx + w/2, cy + h/2
                     pred_boxes.append([x1, y1, x2, y2, c])
             all_preds[img_id] = pred_boxes
+            all_preds_coco[img_id] = pred_boxes_coco
         except Exception:
             all_preds[img_id] = []
+            all_preds_coco[img_id] = []
 
     print(f"  Inference done. Searching optimal threshold...")
 
@@ -285,6 +421,8 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
     if best_scored is None or best_scored_pos is None:
         return None
 
+    coco_metrics = compute_coco_style_metrics(coco, all_preds_coco, all_gt, thresholds_to_try)
+
     summary = {
         "rsna_score": best_scored["rsna_score"],
         "rsna_score_pos": best_scored_pos["rsna_score_pos"],
@@ -296,6 +434,13 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
         "num_positive_images": best_scored["num_positive_images"],
         "num_negative_images": best_scored["num_negative_images"],
         "split": split,
+        "coco_map_50_95": coco_metrics["map_50_95"],
+        "coco_map_50": coco_metrics["map_50"],
+        "coco_map_75": coco_metrics["map_75"],
+        "coco_mar_500": coco_metrics["mar_500"],
+        "coco_f1": coco_metrics["f1"],
+        "coco_precision": coco_metrics["precision"],
+        "coco_recall": coco_metrics["recall"],
     }
 
     positive_best = {
@@ -324,6 +469,7 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
         "per_image": best_scored["per_image"],
         "per_image_pos_best": best_scored_pos["per_image"],
         "positive_best": positive_best,
+        "coco": coco_metrics,
     }
 
     print(
@@ -342,7 +488,7 @@ def evaluate_rsna(model, dataset_dir, split="valid", conf_threshold=0.01,
 def print_results(results, model_name="Model"):
     """Pretty-print RSNA evaluation results."""
     print(f"\n{'='*60}")
-    print(f"  RSNA Evaluation — {model_name}")
+    print(f"  RSNA Evaluation - {model_name}")
     print(f"{'='*60}")
     print(f"  Split: {results['split']} ({results['num_images']} images)")
     print(f"  Best Conf Threshold: {results.get('best_conf_threshold', 'N/A')}")
@@ -355,12 +501,12 @@ def print_results(results, model_name="Model"):
         f"  Images: {results.get('num_positive_images', 0)} positive + "
         f"{results.get('num_negative_images', 0)} negative"
     )
-    print(f"  {'─'*40}")
+    print(f"  {'-'*40}")
     print(f"  Per IoU-threshold breakdown:")
     for t_str, score in results["per_threshold"].items():
         print(f"    IoU {float(t_str):.2f}: {score:.4f}")
     if "threshold_sweep" in results:
-        print(f"  {'─'*40}")
+        print(f"  {'-'*40}")
         print(f"  Confidence threshold sweep:")
         for ct_str, entry in results["threshold_sweep"].items():
             if isinstance(entry, dict):
@@ -371,6 +517,22 @@ def print_results(results, model_name="Model"):
                 score_pos = 0.0
             marker = " <- BEST" if abs(score - results['rsna_score']) < 1e-6 else ""
             print(f"    conf {ct_str}: {score:.4f} (pos={score_pos:.4f}){marker}")
+    if "coco" in results:
+        coco = results["coco"]
+        print(f"  {'-'*40}")
+        print(f"  COCO-style full-split metrics:")
+        print(f"    mAP 50:95: {coco.get('map_50_95', 0.0):.4f}")
+        print(f"    mAP 50:   {coco.get('map_50', 0.0):.4f}")
+        print(f"    mAP 75:   {coco.get('map_75', 0.0):.4f}")
+        print(f"    mAR @500: {coco.get('mar_500', 0.0):.4f}")
+        print(
+            f"    F1:       {coco.get('f1', 0.0):.4f} "
+            f"(P={coco.get('precision', 0.0):.4f}, "
+            f"R={coco.get('recall', 0.0):.4f}, "
+            f"conf={coco.get('best_conf_threshold', 0.0):.2f})"
+        )
+        if coco.get("warning"):
+            print(f"    WARNING: {coco['warning']}")
     print(f"{'='*60}\n")
 
 
@@ -406,6 +568,8 @@ def main():
     results["checkpoint"] = str(args.checkpoint)
     results["summary"]["model_name"] = args.model_name
     results["summary"]["checkpoint"] = str(args.checkpoint)
+    if "coco" in results:
+        results["summary"]["coco"] = results["coco"]
     if "positive_best" in results:
         results["positive_best"]["summary"]["model_name"] = args.model_name
         results["positive_best"]["summary"]["checkpoint"] = str(args.checkpoint)

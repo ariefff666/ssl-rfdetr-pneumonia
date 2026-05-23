@@ -215,8 +215,16 @@ def _metrics_from_eval_json(mode: str) -> dict | None:
 
     summary = data.get("summary", data)
     pos_summary = data.get("positive_best", {}).get("summary", summary)
+    coco = data.get("coco", summary.get("coco", {})) or {}
     return {
         "metric_source": "rsna_standalone",
+        "val_map_50_95": float(coco.get("map_50_95", summary.get("coco_map_50_95", 0)) or 0),
+        "val_map_50": float(coco.get("map_50", summary.get("coco_map_50", 0)) or 0),
+        "val_map_75": float(coco.get("map_75", summary.get("coco_map_75", 0)) or 0),
+        "val_mar": float(coco.get("mar_500", summary.get("coco_mar_500", 0)) or 0),
+        "val_f1": float(coco.get("f1", summary.get("coco_f1", 0)) or 0),
+        "val_precision": float(coco.get("precision", summary.get("coco_precision", 0)) or 0),
+        "val_recall": float(coco.get("recall", summary.get("coco_recall", 0)) or 0),
         "rsna_pos": float(pos_summary.get("rsna_score_pos", summary.get("rsna_score_pos", 0)) or 0),
         "rsna_all": float(summary.get("rsna_score", 0) or 0),
         "rsna_neg": float(summary.get("rsna_score_neg", 0) or 0),

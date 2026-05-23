@@ -702,7 +702,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
         and int(train_cfg.get("eval_interval", 0) or 0) > 0
     )
     ddp_full_val_enabled = distributed and lightning_val_enabled and ddp_full_val
-    if distributed and lightning_val_enabled and not ddp_full_val_enabled:
+    if distributed and lightning_val_enabled:
         safe_dataset_dir = training_dataset_dir.with_name(
             f"{training_dataset_dir.name}_ddp_posval"
         )
@@ -722,11 +722,16 @@ def main(config_path: str, ssl_backbone_path: str | None,
             training_dataset_dir = safe_dataset_dir
             with open(ready_marker, "r") as f:
                 ddp_safe_val_stats = json.load(f)
+        if ddp_full_val_enabled and _is_rank_zero():
+            print(
+                "[DDP] Full validation cannot be run inside Lightning DDP safely on "
+                "RF-DETR when no-annotation images are present. Keeping Lightning "
+                "validation on the DDP-safe positive-only split; use standalone "
+                "Phase 3 for full RSNA and COCO-style evaluation with negatives."
+            )
     elif ddp_full_val_enabled and _is_rank_zero():
         print(
-            "[DDP] Full validation mode: using original valid/test splits with "
-            "negative images. RF-DETR COCO validation callbacks will be removed; "
-            "manual COCO metrics and RSNA will be logged per epoch."
+            "[DDP] Full validation requested, but Lightning validation is disabled."
         )
 
     # Initialize model for backbone injection
@@ -891,19 +896,6 @@ def main(config_path: str, ssl_backbone_path: str | None,
 
     trainer = build_trainer(train_config, model_config, **trainer_kwargs)
     removed_ddp_callbacks = []
-    if ddp_full_val_enabled:
-        removed_ddp_callbacks = _remove_ddp_unsafe_rfdetr_callbacks(trainer)
-        if _is_rank_zero():
-            if removed_ddp_callbacks:
-                print(
-                    "[DDP] Removed RF-DETR callbacks for full validation: "
-                    f"{', '.join(removed_ddp_callbacks)}"
-                )
-            else:
-                print(
-                    "[DDP] Full validation requested; no RF-DETR COCO/early-stop "
-                    "callbacks were found to remove."
-                )
 
     class EpochTimingCallback(Callback):
         """Log train/validation wall time so single-GPU vs DDP runs are comparable."""
@@ -957,10 +949,14 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 print(f"[Timing] validation epoch {trainer.current_epoch}: {elapsed:.1f}s")
 
     rsna_interval = int(train_cfg.get("rsna_eval_interval", 1))
-    if ddp_full_val_enabled and rsna_interval <= 0:
-        rsna_interval = 1
-        if _is_rank_zero():
-            print("[DDP] Full validation requires RSNA metrics; forcing rsna_eval_interval=1.")
+    if ddp_full_val_enabled:
+        if _is_rank_zero() and rsna_interval > 0:
+            print(
+                "[DDP] Per-epoch RSNA callback disabled in --ddp-full-val because "
+                "Lightning validation uses a positive-only safety split. Full RSNA "
+                "and COCO-style metrics run in standalone Phase 3."
+            )
+        rsna_interval = 0
     if rsna_interval > 0:
         rsna_callback = RSNAEvalCallback(
             dataset_dir=dataset_dir,
@@ -1001,7 +997,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
         else:
             print("  RSNA Eval: disabled")
         if ddp_full_val_enabled:
-            print("  DDP full validation: enabled (full valid/test split, manual COCO + RSNA metrics)")
+            print("  DDP full validation: full metrics deferred to standalone Phase 3; Lightning val uses positive-only safety split")
 
     # ── Train ────────────────────────────────────────────────────────────
     start_time = time.time()
