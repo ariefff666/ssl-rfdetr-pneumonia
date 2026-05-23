@@ -397,7 +397,7 @@ mkdir -p "${EVAL_DIR}"
 # Find best checkpoint
 find_best_ckpt() {
     local dir="$1"
-    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth checkpoint.pth; do
+    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth checkpoint.pth last.ckpt; do
         if [ -f "${dir}/${name}" ]; then
             echo "${dir}/${name}"
             return
@@ -406,6 +406,9 @@ find_best_ckpt() {
 
     local latest
     latest=$(ls -1t "${dir}"/checkpoint_*.pth 2>/dev/null | head -n 1 || true)
+    if [ -z "${latest}" ]; then
+        latest=$(ls -1t "${dir}"/checkpoint_*.ckpt 2>/dev/null | head -n 1 || true)
+    fi
     if [ -n "${latest}" ]; then
         echo "${latest}"
     fi
@@ -445,12 +448,14 @@ echo "============================================================"
 echo "PHASE 4: Generating Visualizations (${FRAC_PCT}%)"
 echo "============================================================"
 
-VIZ_DIR="/kaggle/working/visualizations/frac${FRAC_PCT}${RUN_SUFFIX}"
+VIZ_ROOT="${VIZ_ROOT:-/kaggle/working/visualizations/exp2}"
+VIZ_DIR="${VIZ_ROOT}/frac${FRAC_PCT}${RUN_SUFFIX}"
 
 python3 -m src.visualize \
     --dataset-dir "${DATASET_DIR}" \
     --ssl-dir "${SSL_DIR}" \
     --baseline-dir "${BASELINE_DIR}" \
+    --supervised-dir "${SUPERVISED_DIR}" \
     --eval-dir "${EVAL_DIR}" \
     --output-dir "${VIZ_DIR}" \
     --fraction ${FRAC_PCT} 2>/dev/null || echo "Visualization skipped (script may need update)"

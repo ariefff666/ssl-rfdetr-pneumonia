@@ -37,11 +37,13 @@ Usage:
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
 import sys
 import time
+import warnings
 from pathlib import Path
 
 # Ensure project root is in Python path
@@ -90,6 +92,30 @@ def _bind_cuda_device_for_rank() -> None:
     local_rank = _env_local_rank()
     if local_rank < torch.cuda.device_count():
         torch.cuda.set_device(local_rank)
+
+
+def _configure_console_noise_filters(distributed: bool) -> None:
+    """Suppress known noisy warnings that do not affect the training result."""
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*`use_return_dict` is deprecated.*",
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*The AccumulateGrad node's stream does not match.*",
+        category=UserWarning,
+    )
+    if distributed:
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*It is recommended to use `self\.log\(.*sync_dist=True.*",
+            category=UserWarning,
+        )
+    try:
+        torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+    except AttributeError:
+        pass
+    logging.getLogger("transformers").setLevel(logging.ERROR)
 
 
 def _wait_for_path(path: Path, timeout_sec: int = 1800) -> None:
@@ -576,6 +602,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
     local_rank = _env_local_rank()
     world_size = _env_world_size()
     distributed = ddp or world_size > 1 or strategy.startswith("ddp")
+    _configure_console_noise_filters(distributed)
     if distributed:
         _bind_cuda_device_for_rank()
 
