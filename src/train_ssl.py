@@ -182,6 +182,8 @@ def main(
     resume_from: str | None = None,
     ddp_find_unused_override: bool | None = None,
     ddp_backend_override: str | None = None,
+    use_amp_override: bool | None = None,
+    lr_scale: float | None = None,
 ) -> None:
     """Main SSL pre-training loop."""
     cfg = load_config(config_path)
@@ -191,6 +193,14 @@ def main(
         cfg.setdefault("training", {})["ddp_find_unused_parameters"] = ddp_find_unused_override
     if ddp_backend_override is not None:
         cfg.setdefault("training", {})["ddp_backend"] = ddp_backend_override
+    if use_amp_override is not None:
+        cfg.setdefault("training", {})["use_amp"] = use_amp_override
+    if lr_scale is not None:
+        if lr_scale <= 0:
+            raise ValueError("--lr-scale must be greater than 0")
+        train_cfg = cfg.setdefault("training", {})
+        train_cfg["learning_rate"] *= lr_scale
+        train_cfg["min_lr"] *= lr_scale
 
     rank, local_rank, world_size = setup_distributed()
 
@@ -570,10 +580,23 @@ if __name__ == "__main__":
         default=None,
         help="Distributed backend for SSL. Default/config is manual for Kaggle stability.",
     )
+    parser.add_argument(
+        "--no-amp",
+        action="store_true",
+        help="Disable AMP for numerical stability after a non-finite SSL loss.",
+    )
+    parser.add_argument(
+        "--lr-scale",
+        type=float,
+        default=None,
+        help="Scale SSL learning-rate schedule, e.g. 0.5 for recovery runs.",
+    )
     args = parser.parse_args()
     main(
         args.config,
         args.resume,
         ddp_find_unused_override=True if args.ddp_find_unused else None,
         ddp_backend_override=args.ddp_backend,
+        use_amp_override=False if args.no_amp else None,
+        lr_scale=args.lr_scale,
     )
