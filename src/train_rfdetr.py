@@ -1256,6 +1256,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 f"RSNA positive-only={summary.get('rsna_score_pos', 0.0):.4f}, "
                 f"COCO mAP50:95={coco.get('map_50_95', 0.0):.4f} -> {out_path}"
             )
+            if coco.get("warning"):
+                print(f"[StandaloneEval] COCO warning: {coco['warning']}")
 
         def on_train_epoch_end(self, trainer, pl_module):
             if not self._should_run(trainer):

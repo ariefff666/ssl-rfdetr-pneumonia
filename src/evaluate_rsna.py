@@ -199,8 +199,20 @@ def compute_coco_style_metrics(coco: dict, all_preds: dict, all_gt: dict,
                                conf_thresholds: list[float]) -> dict:
     """Compute standalone COCO-style bbox metrics on the full split."""
     categories = coco.get("categories") or [{"id": 1, "name": "Lung Opacity"}]
-    category_id = categories[0].get("id", 1)
-    class_name = categories[0].get("name", "Lung Opacity")
+    category_by_id = {cat.get("id"): cat for cat in categories}
+    ann_category_ids = [
+        ann.get("category_id")
+        for ann in coco.get("annotations", [])
+        if ann.get("category_id") is not None
+    ]
+    if ann_category_ids:
+        category_id = max(set(ann_category_ids), key=ann_category_ids.count)
+    else:
+        category_id = categories[0].get("id", 1)
+    if category_id not in category_by_id:
+        categories = [*categories, {"id": category_id, "name": "Lung Opacity"}]
+        category_by_id = {cat.get("id"): cat for cat in categories}
+    class_name = category_by_id.get(category_id, {}).get("name", "Lung Opacity")
 
     coco_results = []
     for img in coco.get("images", []):
