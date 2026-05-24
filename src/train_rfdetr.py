@@ -315,6 +315,10 @@ def _disable_lightning_periodic_checkpoints(trainer) -> list[str]:
             name = callback.__class__.__name__
             dirpath = getattr(callback, "dirpath", None)
             filename = getattr(callback, "filename", None)
+            extension = getattr(callback, "FILE_EXTENSION", None)
+            if name == "BestModelCallback" or extension == ".pth" or filename == "checkpoint_best_regular":
+                kept_callbacks.append(callback)
+                continue
             removed.append(f"{name}(dirpath={dirpath}, filename={filename})")
             continue
         kept_callbacks.append(callback)
@@ -456,7 +460,7 @@ def inject_ssl_backbone(model, ssl_backbone_path: str) -> None:
     )
 
     if is_patch16:
-        print("[SSL] Format: RF-DETR/HuggingFace Style (Patch 16) — direct 1:1 injection")
+        print("[SSL] Format: RF-DETR/HuggingFace Style (Patch 16) - direct 1:1 injection")
         loaded = 0
         for rf_key in rfdetr_state.keys():
             for ssl_key in ssl_state_dict.keys():
@@ -471,7 +475,7 @@ def inject_ssl_backbone(model, ssl_backbone_path: str) -> None:
         return
 
     # Facebook torch.hub format — needs QKV splitting
-    print("[SSL] Format: Facebook torch.hub Style (Patch 14) — splitting QKV/SwiGLU")
+    print("[SSL] Format: Facebook torch.hub Style (Patch 14) - splitting QKV/SwiGLU")
     rfdetr_norm_map = {_normalize_rfdetr_key(k): k for k in rfdetr_state}
     loaded, skipped = 0, 0
 
@@ -691,7 +695,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
 
     if _is_rank_zero():
         print("=" * 70)
-        print(f"RF-DETR Fine-Tuning — {mode_str}")
+        print(f"RF-DETR Fine-Tuning - {mode_str}")
         print("=" * 70)
 
     # ── Dataset Preparation ──────────────────────────────────────────────
@@ -1084,6 +1088,89 @@ def main(config_path: str, ssl_backbone_path: str | None,
         def on_train_epoch_end(self, trainer, pl_module):
             self._check_space(trainer, f"train_epoch_{trainer.current_epoch}_end")
 
+    def _current_inference_state_dict(trainer, pl_module) -> dict:
+        for callback in getattr(trainer, "callbacks", []):
+            getter = getattr(callback, "get_ema_model_state_dict", None)
+            if callable(getter):
+                state_dict = getter()
+                if state_dict is not None:
+                    return {
+                        k: v.detach().cpu() if isinstance(v, torch.Tensor) else v
+                        for k, v in state_dict.items()
+                    }
+
+        model = getattr(pl_module, "model", None)
+        if model is None or not hasattr(model, "state_dict"):
+            raise RuntimeError("Could not extract RF-DETR model state for inference checkpoint.")
+        original = getattr(model, "_orig_mod", None)
+        raw_model = original if isinstance(original, torch.nn.Module) else model
+        return {
+            k: v.detach().cpu() if isinstance(v, torch.Tensor) else v
+            for k, v in raw_model.state_dict().items()
+        }
+
+    def _training_args_for_checkpoint(trainer, pl_module):
+        train_config_for_args = getattr(pl_module, "train_config", None)
+        dataset_class_names = getattr(getattr(trainer, "datamodule", None), "class_names", None)
+        if (
+            train_config_for_args is not None
+            and dataset_class_names is not None
+            and hasattr(train_config_for_args, "model_copy")
+            and getattr(train_config_for_args, "class_names", None) is None
+        ):
+            train_config_for_args = train_config_for_args.model_copy(
+                update={"class_names": dataset_class_names}
+            )
+        if hasattr(train_config_for_args, "model_dump"):
+            return train_config_for_args.model_dump()
+        return train_config_for_args
+
+    def _build_inference_checkpoint_payload(trainer, pl_module) -> dict:
+        model_state = _current_inference_state_dict(trainer, pl_module)
+        args_dict = _training_args_for_checkpoint(trainer, pl_module)
+        try:
+            from rfdetr.training.callbacks.best_model import BestModelCallback
+
+            model_name = BestModelCallback._resolve_model_name(pl_module)
+            return BestModelCallback._build_checkpoint_payload(
+                model_state,
+                args_dict,
+                trainer,
+                model_name=model_name,
+            )
+        except Exception:
+            payload = {
+                "model": model_state,
+                "args": args_dict,
+                "epoch": trainer.current_epoch,
+                "state_dict": {f"model.{k}": v for k, v in model_state.items()},
+                "global_step": trainer.global_step,
+            }
+            model_config_for_name = getattr(pl_module, "model_config", None)
+            config_type_name = type(model_config_for_name).__name__ if model_config_for_name is not None else ""
+            if config_type_name.startswith("RFDETR") and config_type_name.endswith("Config"):
+                payload["model_name"] = config_type_name.removesuffix("Config")
+            return payload
+
+    def _save_inference_checkpoint(path: Path, trainer, pl_module) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(_build_inference_checkpoint_payload(trainer, pl_module), path)
+        return path
+
+    class FinalInferenceCheckpointCallback(Callback):
+        """Always leave one RF-DETR-compatible .pth checkpoint for Phase 3 and visualization."""
+
+        def __init__(self, output_dir: Path):
+            self.output_dir = Path(output_dir)
+
+        def on_fit_end(self, trainer, pl_module):
+            if not trainer.is_global_zero:
+                return
+            final_path = self.output_dir / "checkpoint_final.pth"
+            _save_inference_checkpoint(final_path, trainer, pl_module)
+            print(f"[Checkpoint] Final inference checkpoint saved to: {final_path}")
+
     class StandaloneFullEvalCallback(Callback):
         """Run the standalone RSNA/COCO-style evaluator from rank 0 every N epochs."""
 
@@ -1120,25 +1207,10 @@ def main(config_path: str, ssl_backbone_path: str | None,
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 torch.distributed.barrier()
 
-        def _save_temp_checkpoint(self, pl_module, epoch: int) -> Path:
+        def _save_temp_checkpoint(self, trainer, pl_module, epoch: int) -> Path:
             self.temp_dir.mkdir(parents=True, exist_ok=True)
-            state_dict = pl_module.state_dict()
-            model_state = {
-                k.replace("model.", "", 1): v.detach().cpu()
-                for k, v in state_dict.items()
-                if k.startswith("model.")
-            }
-            if not model_state:
-                model = getattr(pl_module, "model", None)
-                if model is None or not hasattr(model, "state_dict"):
-                    raise RuntimeError("Could not extract RF-DETR model state for standalone eval.")
-                model_state = {
-                    k: v.detach().cpu()
-                    for k, v in model.state_dict().items()
-                }
             path = self.temp_dir / f"epoch_{epoch:04d}_rank0.pth"
-            torch.save({"model": model_state}, path)
-            return path
+            return _save_inference_checkpoint(path, trainer, pl_module)
 
         def _log_metrics(self, trainer, split: str, results: dict, epoch: int) -> None:
             summary = results.get("summary", {})
@@ -1180,7 +1252,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
                 json.dump(results, f, indent=2)
             print(
                 f"[StandaloneEval] Epoch {epoch} {split}: "
-                f"RSNA={summary.get('rsna_score', 0.0):.4f}, "
+                f"RSNA all-image={summary.get('rsna_score', 0.0):.4f}, "
+                f"RSNA positive-only={summary.get('rsna_score_pos', 0.0):.4f}, "
                 f"COCO mAP50:95={coco.get('map_50_95', 0.0):.4f} -> {out_path}"
             )
 
@@ -1199,7 +1272,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
                         f"[StandaloneEval] Epoch {epoch}: running full-split "
                         f"standalone evaluation for splits={','.join(self.splits)}"
                     )
-                    temp_ckpt = self._save_temp_checkpoint(pl_module, epoch)
+                    temp_ckpt = self._save_temp_checkpoint(trainer, pl_module, epoch)
                     eval_model = load_model(temp_ckpt)
                     for split in self.splits:
                         results = evaluate_rsna(
@@ -1568,6 +1641,7 @@ def main(config_path: str, ssl_backbone_path: str | None,
         min_free_gb = int(os.environ.get("KAGGLE_MIN_FREE_GB", "4"))
         trainer.callbacks.append(KaggleDiskGuardCallback(output_dir, min_free_gb=min_free_gb))
     trainer.callbacks.append(EpochTimingCallback())
+    trainer.callbacks.append(FinalInferenceCheckpointCallback(output_dir))
     if standalone_eval_interval > 0:
         trainer.callbacks.append(
             StandaloneFullEvalCallback(

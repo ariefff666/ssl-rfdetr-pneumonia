@@ -23,7 +23,7 @@
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --ddp-full-val --epochs 2  # DDP-safe val + standalone full RSNA
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-val-with-negatives --epochs 2  # Experimental full Lightning val incl. negatives
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-standalone-eval-interval 5  # Experimental rank-0 full eval every 5 epochs
-#   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-zero-empty-map --epochs 2  # Experimental full Lightning val + zero-empty MAP patch
+#   ALLOW_DDP_ZERO_EMPTY_MAP=1 bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-zero-empty-map --epochs 2  # Known-unsafe deadlock experiment
 #   bash scripts/run_kaggle.sh 0.1 --ddp --ddp-eval-after --epochs 2  # DDP train + standalone eval
 #   bash scripts/run_kaggle.sh 0.1 --ssl --ddp --epochs 2 # SSL + RF-DETR DDP timing
 #
@@ -145,10 +145,15 @@ if ! [[ "${DDP_STANDALONE_EVAL_INTERVAL}" =~ ^[0-9]+$ ]]; then
     echo "Invalid --ddp-standalone-eval-interval: ${DDP_STANDALONE_EVAL_INTERVAL}. Use a non-negative integer."
     exit 1
 fi
+if [ "$RUN_DDP_ZERO_EMPTY_MAP" -eq 1 ] && [ "${ALLOW_DDP_ZERO_EMPTY_MAP:-0}" -ne 1 ]; then
+    echo "ERROR: --ddp-zero-empty-map is currently a known-unsafe experiment and still deadlocks on Kaggle DDP."
+    echo "Use --ddp-full-val for stable runs. To reproduce the failed experiment anyway, set ALLOW_DDP_ZERO_EMPTY_MAP=1."
+    exit 1
+fi
 
 FRAC_PCT=$(python3 -c "print(int(float('${FRACTION}') * 100))")
 echo "============================================================"
-echo "Pipeline: Fraction ${FRAC_PCT}% — $(date)"
+echo "Pipeline: Fraction ${FRAC_PCT}% - $(date)"
 echo "============================================================"
 
 # --- NCCL Fix for Kaggle ---
@@ -271,7 +276,7 @@ elif [ -f "$BACKBONE_100EP_LEGACY" ]; then
     echo "SSL Backbone: ${FINAL_BACKBONE} (100 epoch legacy path)"
 elif [ -f "$BACKBONE_50EP" ]; then
     FINAL_BACKBONE="$BACKBONE_50EP"
-    echo "SSL Backbone: ${FINAL_BACKBONE} (50 epoch — will resume to 100 if --ssl flag set)"
+    echo "SSL Backbone: ${FINAL_BACKBONE} (50 epoch - will resume to 100 if --ssl flag set)"
 else
     FINAL_BACKBONE=""
     echo "WARNING: No SSL backbone found. SSL experiments will be skipped."
@@ -451,7 +456,7 @@ fi
 if mode_enabled ssl; then
     echo ""
     echo "============================================================"
-    echo "PHASE 2A: RF-DETR Fine-tune — SSL backbone (${FRAC_PCT}%)"
+    echo "PHASE 2A: RF-DETR Fine-tune - SSL backbone (${FRAC_PCT}%)"
     echo "============================================================"
 
     ensure_free_space
@@ -471,7 +476,7 @@ fi
 if mode_enabled baseline; then
     echo ""
     echo "============================================================"
-    echo "PHASE 2B: RF-DETR Fine-tune — Baseline (${FRAC_PCT}%)"
+    echo "PHASE 2B: RF-DETR Fine-tune - Baseline (${FRAC_PCT}%)"
     echo "============================================================"
 
     ensure_free_space
@@ -490,7 +495,7 @@ fi
 if mode_enabled supervised; then
     echo ""
     echo "============================================================"
-    echo "PHASE 2C: RF-DETR Fine-tune — ViT Supervised (${FRAC_PCT}%)"
+    echo "PHASE 2C: RF-DETR Fine-tune - ViT Supervised (${FRAC_PCT}%)"
     echo "============================================================"
 
     ensure_free_space
@@ -536,7 +541,7 @@ mkdir -p "${EVAL_DIR}"
 # Find best checkpoint
 find_best_ckpt() {
     local dir="$1"
-    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth checkpoint.pth last.ckpt; do
+    for name in checkpoint_best_total.pth checkpoint_best_ema.pth checkpoint_best_regular.pth checkpoint_final.pth checkpoint.pth last.ckpt; do
         if [ -f "${dir}/${name}" ]; then
             echo "${dir}/${name}"
             return
@@ -575,6 +580,8 @@ for SPLIT in valid test; do
                 --box-resize-factor 0.875 \
                 --model-name "${MODE}_frac${FRAC_PCT}${RUN_SUFFIX}" \
                 --output "${EVAL_DIR}/rsna_${MODE}_${SPLIT}.json"
+        else
+            echo "[Skip] No RF-DETR inference checkpoint found for ${MODE} on ${SPLIT}: ${CKPT_DIR}"
         fi
     done
 done
@@ -601,7 +608,7 @@ python3 -m src.visualize \
 
 echo ""
 echo "============================================================"
-echo "DONE: Fraction ${FRAC_PCT}% — $(date)"
+echo "DONE: Fraction ${FRAC_PCT}% - $(date)"
 echo "  SSL checkpoints:        ${SSL_DIR}"
 echo "  Baseline checkpoints:   ${BASELINE_DIR}"
 echo "  Supervised checkpoints: ${SUPERVISED_DIR}"

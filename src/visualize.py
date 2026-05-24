@@ -122,6 +122,7 @@ def _find_inference_checkpoint(model_dir: str | None) -> Path | None:
         "checkpoint_best_total.pth",
         "checkpoint_best_ema.pth",
         "checkpoint_best_regular.pth",
+        "checkpoint_final.pth",
         "checkpoint.pth",
         "last.ckpt",
     ]
