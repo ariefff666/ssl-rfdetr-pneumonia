@@ -21,6 +21,8 @@ model:
 
 # --- Training (Sesuai Proposal Tabel III-6 + RF-DETR Docs) ---
 training:
+  seed: 42
+  deterministic: true
   epochs: 50
   batch_size: 8                   # Single GPU on Kaggle T4
   grad_accum_steps: 2             # 8 × 2 = 16 effective batch size (single GPU)

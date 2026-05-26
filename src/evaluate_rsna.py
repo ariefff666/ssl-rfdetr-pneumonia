@@ -267,13 +267,47 @@ def compute_coco_style_metrics(coco: dict, all_preds: dict, all_gt: dict,
                 evaluator.evaluate()
                 evaluator.accumulate()
                 evaluator.summarize()
-            stats = evaluator.stats
+
+            # pycocotools exposes a summary vector, but some installed builds have
+            # returned an invalid stats[0] while AP50/AP75 were valid. Pull the
+            # reported values directly from the accumulated precision/recall
+            # tensors so standalone metrics match Lightning COCO-style metrics.
+            precision = evaluator.eval.get("precision")
+            recall = evaluator.eval.get("recall")
+            if precision is None or recall is None:
+                raise RuntimeError("COCOeval did not populate precision/recall tensors")
+
+            area_labels = list(getattr(evaluator.params, "areaRngLbl", ["all"]))
+            max_dets = list(getattr(evaluator.params, "maxDets", [500]))
+            area_idx = area_labels.index("all") if "all" in area_labels else 0
+            max_det_idx = max_dets.index(500) if 500 in max_dets else len(max_dets) - 1
+            cat_idx = 0
+
+            def _mean_valid(values) -> float:
+                arr = np.asarray(values, dtype=np.float64)
+                valid = arr[arr > -1]
+                return float(valid.mean()) if valid.size else 0.0
+
+            iou_thrs = np.asarray(getattr(evaluator.params, "iouThrs", []), dtype=np.float64)
+            precision_slice = precision[:, :, cat_idx, area_idx, max_det_idx]
+            recall_slice = recall[:, cat_idx, area_idx, max_det_idx]
+            idx_50 = int(np.abs(iou_thrs - 0.50).argmin()) if iou_thrs.size else 0
+            idx_75 = int(np.abs(iou_thrs - 0.75).argmin()) if iou_thrs.size else min(2, precision_slice.shape[0] - 1)
+
+            raw_stats = getattr(evaluator, "stats", None)
             coco_metrics.update({
-                "map_50_95": float(max(stats[0], 0.0)),
-                "map_50": float(max(stats[1], 0.0)),
-                "map_75": float(max(stats[2], 0.0)),
-                "mar_500": float(max(stats[8], 0.0)),
+                "map_50_95": _mean_valid(precision_slice),
+                "map_50": _mean_valid(precision_slice[idx_50]),
+                "map_75": _mean_valid(precision_slice[idx_75]),
+                "mar_500": _mean_valid(recall_slice),
+                "map_source": "pycocotools_precision_tensor",
             })
+            if raw_stats is not None and len(raw_stats) >= 3:
+                coco_metrics.update({
+                    "pycocotools_stats_map_50_95": float(raw_stats[0]),
+                    "pycocotools_stats_map_50": float(raw_stats[1]),
+                    "pycocotools_stats_map_75": float(raw_stats[2]),
+                })
         except Exception as exc:
             coco_metrics["warning"] = f"COCOeval failed: {exc}"
 

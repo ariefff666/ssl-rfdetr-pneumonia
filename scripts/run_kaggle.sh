@@ -18,6 +18,8 @@
 #   bash scripts/run_kaggle.sh 0.1                 # Fine-tune only (10%), single GPU
 #   bash scripts/run_kaggle.sh 0.1 --ssl           # Include SSL pre-training
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl      # Run only one backbone mode: ssl, baseline, supervised, or all
+#   bash scripts/run_kaggle.sh 0.1 --mode ssl --eval-all-modes  # Train ssl only, then compare all available modes
+#   bash scripts/run_kaggle.sh 0.1 --mode none --eval-all-modes # Re-run eval + visualizations only
 #   bash scripts/run_kaggle.sh 0.1 --ddp --epochs 2       # RF-DETR DDP timing smoke test, no Lightning val
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --epochs 2  # DDP + RF-DETR val per epoch
 #   bash scripts/run_kaggle.sh 0.1 --mode ssl --ddp --ddp-validate --ddp-full-val --epochs 2  # DDP-safe val + standalone full RSNA
@@ -51,6 +53,8 @@ DDP_STANDALONE_EVAL_INTERVAL="${DDP_STANDALONE_EVAL_INTERVAL:-0}"
 DDP_STANDALONE_EVAL_SPLITS="${DDP_STANDALONE_EVAL_SPLITS:-valid}"
 OVERRIDE_EPOCHS=""
 RUN_MODE="all"
+EVAL_ALL_MODES=0
+RUN_SEED="${RUN_SEED:-42}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --ssl)
@@ -126,12 +130,23 @@ while [ "$#" -gt 0 ]; do
             fi
             RUN_MODE="$1"
             case "$RUN_MODE" in
-                all|ssl|baseline|supervised) ;;
+                all|none|ssl|baseline|supervised) ;;
                 *)
-                    echo "Invalid --mode: ${RUN_MODE}. Use all, ssl, baseline, or supervised."
+                    echo "Invalid --mode: ${RUN_MODE}. Use all, none, ssl, baseline, or supervised."
                     exit 1
                     ;;
             esac
+            ;;
+        --eval-all-modes)
+            EVAL_ALL_MODES=1
+            ;;
+        --seed)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing value for --seed"
+                exit 1
+            fi
+            RUN_SEED="$1"
             ;;
         *)
             echo "Unknown option: $1"
@@ -145,9 +160,17 @@ if ! [[ "${DDP_STANDALONE_EVAL_INTERVAL}" =~ ^[0-9]+$ ]]; then
     echo "Invalid --ddp-standalone-eval-interval: ${DDP_STANDALONE_EVAL_INTERVAL}. Use a non-negative integer."
     exit 1
 fi
+if ! [[ "${RUN_SEED}" =~ ^[0-9]+$ ]]; then
+    echo "Invalid --seed: ${RUN_SEED}. Use a non-negative integer."
+    exit 1
+fi
 if [ "$RUN_DDP_ZERO_EMPTY_MAP" -eq 1 ] && [ "${ALLOW_DDP_ZERO_EMPTY_MAP:-0}" -ne 1 ]; then
     echo "ERROR: --ddp-zero-empty-map is currently a known-unsafe experiment and still deadlocks on Kaggle DDP."
     echo "Use --ddp-full-val for stable runs. To reproduce the failed experiment anyway, set ALLOW_DDP_ZERO_EMPTY_MAP=1."
+    exit 1
+fi
+if [ "$RUN_MODE" = "none" ] && [ "$EVAL_ALL_MODES" -ne 1 ]; then
+    echo "ERROR: --mode none skips all training modes. Add --eval-all-modes to run evaluation/visualization from existing checkpoints."
     exit 1
 fi
 
@@ -161,6 +184,9 @@ export NCCL_P2P_DISABLE=1
 export NCCL_IB_DISABLE=1
 export NCCL_ASYNC_ERROR_HANDLING=1
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+export PYTHONHASHSEED="${RUN_SEED}"
+export EXPERIMENT_SEED="${RUN_SEED}"
+export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
 
 # --- Clean up stale torchrun env vars to prevent conflicts ---
 unset RANK LOCAL_RANK WORLD_SIZE MASTER_ADDR MASTER_PORT GROUP_RANK LOCAL_WORLD_SIZE
@@ -244,6 +270,7 @@ if [ "$RUN_DDP" -eq 1 ]; then
 else
     echo "RF-DETR fine-tuning: single GPU; SSL pre-training can use torchrun"
 fi
+TRAIN_EXTRA_ARGS+=(--seed "${RUN_SEED}")
 if [ "${DDP_STANDALONE_EVAL_INTERVAL}" -gt 0 ]; then
     TRAIN_EXTRA_ARGS+=(
         --standalone-eval-interval "${DDP_STANDALONE_EVAL_INTERVAL}"
@@ -256,6 +283,8 @@ if [ -n "$OVERRIDE_EPOCHS" ]; then
     echo "RF-DETR epoch override: ${OVERRIDE_EPOCHS}"
 fi
 echo "RF-DETR run mode: ${RUN_MODE}"
+echo "RF-DETR eval all modes: ${EVAL_ALL_MODES}"
+echo "Experiment seed: ${RUN_SEED}"
 
 # ==============================================================================
 # INPUT PATHS
@@ -289,10 +318,24 @@ fi
 
 mode_enabled() {
     local mode="$1"
+    if [ "$RUN_MODE" = "none" ]; then
+        return 1
+    fi
     if [ "$mode" = "ssl" ] && [ "$SKIP_SSL" -ne 0 ]; then
         return 1
     fi
     [ "$RUN_MODE" = "all" ] || [ "$RUN_MODE" = "$mode" ]
+}
+
+eval_mode_enabled() {
+    local mode="$1"
+    if [ "$mode" = "ssl" ] && [ "$SKIP_SSL" -ne 0 ]; then
+        return 1
+    fi
+    if [ "$EVAL_ALL_MODES" -eq 1 ]; then
+        return 0
+    fi
+    mode_enabled "$mode"
 }
 
 # --- Output directories ---
@@ -427,28 +470,33 @@ with open('configs/finetune_rfdetr.yaml') as f:
     cfg = yaml.safe_load(f)
 cfg['data']['data_fraction'] = ${FRACTION}
 cfg['data']['dataset_dir'] = '${DATASET_DIR}'
+cfg.setdefault('training', {})['seed'] = int('${RUN_SEED}')
 with open('${TEMP_CONFIG}', 'w') as f:
     yaml.dump(cfg, f)
 print('Config written to ${TEMP_CONFIG}')
 print(f'  data_fraction: {cfg[\"data\"][\"data_fraction\"]}')
 print(f'  dataset_dir: {cfg[\"data\"][\"dataset_dir\"]}')
+print(f'  seed: {cfg[\"training\"][\"seed\"]}')
 "
 
     python3 -m src.data.prepare_coco --config "${TEMP_CONFIG}"
 fi
 
-# Ensure config always exists
-if [ ! -f "${TEMP_CONFIG}" ]; then
-    python3 -c "
+# Always refresh the temp config so --mode none / re-eval runs cannot reuse a stale fraction path or seed.
+python3 -c "
 import yaml
 with open('configs/finetune_rfdetr.yaml') as f:
     cfg = yaml.safe_load(f)
 cfg['data']['data_fraction'] = ${FRACTION}
 cfg['data']['dataset_dir'] = '${DATASET_DIR}'
+cfg.setdefault('training', {})['seed'] = int('${RUN_SEED}')
 with open('${TEMP_CONFIG}', 'w') as f:
     yaml.dump(cfg, f)
+print('Config refreshed at ${TEMP_CONFIG}')
+print(f'  data_fraction: {cfg[\"data\"][\"data_fraction\"]}')
+print(f'  dataset_dir: {cfg[\"data\"][\"dataset_dir\"]}')
+print(f'  seed: {cfg[\"training\"][\"seed\"]}')
 "
-fi
 
 # ==============================================================================
 # PHASE 2A: RF-DETR Fine-tune — SSL backbone
@@ -509,7 +557,7 @@ if mode_enabled supervised; then
     ensure_free_space
 fi
 
-if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_VALIDATE" -eq 0 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ]; then
+if [ "$RUN_DDP" -eq 1 ] && [ "$RUN_DDP_VALIDATE" -eq 0 ] && [ "$RUN_DDP_EVAL_AFTER" -eq 0 ] && [ "$EVAL_ALL_MODES" -eq 0 ]; then
     echo ""
     echo "============================================================"
     echo "DONE: DDP timing run (${FRAC_PCT}%) - validation/evaluation skipped by design"
@@ -560,7 +608,7 @@ find_best_ckpt() {
 
 for SPLIT in valid test; do
     for MODE in ssl baseline supervised; do
-        if ! mode_enabled "$MODE"; then
+        if ! eval_mode_enabled "$MODE"; then
             continue
         fi
 

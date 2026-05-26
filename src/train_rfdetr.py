@@ -41,6 +41,7 @@ import gc
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sys
@@ -55,6 +56,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 import torch
+import numpy as np
 import yaml
 
 
@@ -85,6 +87,37 @@ def _env_local_rank() -> int:
 
 def _is_rank_zero() -> bool:
     return _env_rank() == 0
+
+
+def _set_reproducibility(seed: int | None, deterministic: bool = True) -> None:
+    """Set common RNG controls for repeatable RF-DETR experiments."""
+    if seed is None:
+        return
+
+    seed = int(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    try:
+        import pytorch_lightning as pl
+        pl.seed_everything(seed, workers=True, verbose=False)
+    except Exception:
+        pass
+
+    if deterministic:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        except TypeError:
+            torch.use_deterministic_algorithms(True)
 
 
 def _bind_cuda_device_for_rank() -> None:
@@ -655,7 +688,8 @@ def main(config_path: str, ssl_backbone_path: str | None,
          ddp_val_with_negatives: bool = False,
          ddp_map_zero_update: bool = False,
          standalone_eval_interval: int = 0,
-         standalone_eval_splits: str = "valid") -> None:
+         standalone_eval_splits: str = "valid",
+         seed: int | None = None) -> None:
     """Main RF-DETR fine-tuning pipeline using Custom Training API (PTL)."""
     cfg = load_config(config_path)
     rank = _env_rank()
@@ -681,6 +715,15 @@ def main(config_path: str, ssl_backbone_path: str | None,
         train_cfg["eval_interval"] = eval_interval
     if rsna_eval_interval is not None:
         train_cfg["rsna_eval_interval"] = rsna_eval_interval
+
+    if seed is not None:
+        train_cfg["seed"] = int(seed)
+    seed_value = train_cfg.get("seed", os.environ.get("EXPERIMENT_SEED"))
+    seed_value = int(seed_value) if seed_value is not None else None
+    deterministic = bool(train_cfg.get("deterministic", True))
+    _set_reproducibility(seed_value, deterministic=deterministic)
+    if _is_rank_zero() and seed_value is not None:
+        print(f"[Seed] seed={seed_value}, deterministic={deterministic}")
 
     # Determine backbone mode
     if ssl_backbone_path:
@@ -880,6 +923,9 @@ def main(config_path: str, ssl_backbone_path: str | None,
         for key, value in ddp_optional_kwargs.items():
             if _train_config_accepts(TrainConfig, key):
                 train_config_kwargs[key] = value
+
+    if seed_value is not None and _train_config_accepts(TrainConfig, "seed"):
+        train_config_kwargs["seed"] = seed_value
 
     if "eval_interval" in train_cfg:
         train_config_kwargs["eval_interval"] = train_cfg["eval_interval"]
@@ -1816,6 +1862,8 @@ if __name__ == "__main__":
                         ))
     parser.add_argument("--standalone-eval-splits", type=str, default="valid",
                         help="Comma-separated splits for standalone eval: valid, test, or valid,test.")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Experiment seed for Python, NumPy, PyTorch, and Lightning workers.")
     args = parser.parse_args()
 
     main(
@@ -1841,4 +1889,5 @@ if __name__ == "__main__":
         ddp_map_zero_update=args.ddp_map_zero_update,
         standalone_eval_interval=args.standalone_eval_interval,
         standalone_eval_splits=args.standalone_eval_splits,
+        seed=args.seed,
     )
