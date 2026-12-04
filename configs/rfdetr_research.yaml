@@ -1,21 +1,80 @@
-# Konfigurasi pipeline penelitian RF-DETR untuk dataset RSNA.
-# Mode dan fraksi dipilih saat menjalankan scripts/run_new_train.sh.
+# ==============================================================================
+# RF-DETR Research Configuration (new_train pipeline)
+# Pneumonia Detection on RSNA Stage 2 Dataset — Kaggle T4 x2 DDP
+#
+# Template sengaja disamakan dengan configs/finetune_rfdetr.yaml agar mudah dibaca.
+# Perbedaan utama:
+#   - Distribusi data NATURAL (TIDAK di-balance 1:1; semua gambar negatif dipertahankan)
+#   - Split train/valid/test KONSTAN 80/10/10 melalui file split_manifest tetap
+#   - Dirancang untuk multi-GPU DDP (Kaggle T4 x2) tanpa deadlock
+#   - Logging Forge / Weights & Biases melalui Kaggle Secret WANDB_API_KEY
+# ==============================================================================
 
-distributed:
-  processes: 2
-  omp_threads: 1
+# --- Data ---
+data:
+  # Direktori output COCO dataset (akan otomatis dibuat oleh new_train/prepare_dataset.py)
+  dataset_dir: "/kaggle/working/dataset_coco_new"
+  # File manifest split tetap (80/10/10) agar gambar train/valid/test selalu konstan antar-run
+  split_manifest: "/kaggle/working/rsna_split_manifest.csv"
+  # Path input Kaggle dataset PNG RSNA (stevezeyuzhang/rsna-pneumonia-detection-challenge)
+  train_labels_csv: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"
+  class_info_csv: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_detailed_class_info.csv"
+  image_dir: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_images_png"
+  # Fraksi data train bertingkat (0.25, 0.5, 0.75, 1.0) — natural distribution (tanpa balancing)
+  data_fraction: 1.0
 
+# --- Model ---
+model:
+  # RF-DETR Small (ViT-S/16 DINOv2 backbone, resolusi bawaan 512x512)
+  variant: "RFDETRSmall"
+  num_classes: 1                  # Single class: "Lung Opacity"
+  resolution: 512                 # Diteruskan ke RFDETRSmall(resolution=512), BUKAN TrainConfig
+
+# --- Training ---
 training:
-  epochs: 50
-  session_epochs: 40
-  session_minutes: 600
-  batch_size: 8
-  grad_accum_steps: 2
-  resolution: 512
-  num_workers: 4
   seed: 42
+  deterministic: true
+  epochs: 50
+  # Kaggle T4 x2 (2 GPU): 8 x 1 x 2 GPU = 16 effective batch size.
+  # Menjaga grad_accum_steps=1 juga menghindari bug DDP static_graph pada sebagian versi rfdetr.
+  # Jika terjadi CUDA OOM, ubah ke batch_size: 4 dan grad_accum_steps: 2.
+  batch_size: 8
+  grad_accum_steps: 1
+  num_workers: 2                  # 2 worker per GPU x 2 GPU = 4 worker (pas dengan 4 vCPU Kaggle)
+  learning_rate: 0.0001           # LR detection head (decoder)
+  lr_encoder: 0.00005             # LR backbone encoder
+  weight_decay: 0.0001
+  lr_scheduler: "cosine"
+  warmup_epochs: 2
+  use_ema: true
+  eval_interval: 1                # Validasi COCO setiap N epoch
+  checkpoint_interval: 10         # Simpan checkpoint periodik setiap N epoch
+  compute_val_loss: true          # Catat val/loss ke metrics.csv & Forge/W&B
+  progress_bar: "tqdm"            # Progress bar agar terlihat di output Kaggle
 
+  # Early stopping (dimatikan sesuai protokol proposal agar perbandingan epoch setara)
+  early_stopping: false
+  early_stopping_patience: 10
+  early_stopping_min_delta: 0.001
+
+# --- SSL Backbone (disiapkan untuk tahap eksperimen SSL berikutnya) ---
+ssl:
+  pretrained_backbone: "/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_100.pth"
+  ablation_backbone_50ep: "/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_50 (p16).pth"
+
+# --- Checkpointing ---
+checkpoint:
+  output_dir: "/kaggle/working/checkpoints/new_train"
+
+# --- Logging (CoreWeave Forge / Weights & Biases) ---
+# Catatan: Forge masih menggunakan Python SDK `wandb` dan Kaggle Secret `WANDB_API_KEY`.
 logging:
-  wandb: true
-  project: rfdetr-rsna-research
-  entity: ""
+  use_wandb: true
+  wandb_project: "ssl-rfdetr-pneumonia"
+  wandb_entity: ""                # Kosongkan untuk memakai default entity akun Forge/W&B Anda
+  wandb_run_name: "rfdetr-new-baseline"
+  use_tensorboard: false
+
+# --- Augmentation ---
+# null = pakai augmentasi bawaan RF-DETR (sesuai Proposal 3.3.3 C untuk tahap baseline/uji DDP).
+augmentation: null

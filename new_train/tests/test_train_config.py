@@ -1,0 +1,104 @@
+"""Unit tests for new_train.train configuration and schema safety."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from new_train.train import (
+    build_train_kwargs,
+    filter_train_kwargs,
+    parse_args,
+    resolve_wandb_settings,
+)
+
+
+class TrainConfigTests(unittest.TestCase):
+    def _sample_cfg(self) -> dict:
+        return {
+            "data": {"dataset_dir": "/tmp/ds"},
+            "model": {"variant": "RFDETRSmall", "num_classes": 1, "resolution": 512},
+            "training": {
+                "seed": 42,
+                "epochs": 50,
+                "batch_size": 8,
+                "grad_accum_steps": 1,
+                "num_workers": 2,
+                "learning_rate": 1e-4,
+                "lr_encoder": 5e-5,
+                "weight_decay": 1e-4,
+                "lr_scheduler": "cosine",
+                "warmup_epochs": 2,
+                "eval_interval": 1,
+                "checkpoint_interval": 10,
+                "early_stopping": False,
+                "progress_bar": "tqdm",
+            },
+            "logging": {
+                "use_wandb": True,
+                "wandb_project": "ssl-rfdetr-pneumonia",
+                "wandb_entity": "",
+                "wandb_run_name": "rfdetr-new-baseline",
+                "use_tensorboard": False,
+            },
+        }
+
+    def test_resolution_never_passed_to_train_kwargs(self) -> None:
+        cfg = self._sample_cfg()
+        args = parse_args(["--epochs", "2", "--batch-size", "4", "--resolution", "512"])
+        wandb_cfg = resolve_wandb_settings(cfg["logging"], args, "smoke-run", env={})
+
+        kwargs, _ = build_train_kwargs(
+            cfg=cfg,
+            args=args,
+            dataset_dir=Path("/tmp/ds"),
+            output_dir=Path("/tmp/out"),
+            world_size=2,
+            wandb_settings=wandb_cfg,
+            allowed_fields=None,
+        )
+
+        self.assertNotIn("resolution", kwargs)
+        self.assertEqual(kwargs["devices"], "auto")
+        self.assertEqual(kwargs["strategy"], "ddp")
+        self.assertTrue(kwargs["train_log_sync_dist"])
+        # Warmup clamped to 0 for 2-epoch smoke test
+        self.assertEqual(kwargs["warmup_epochs"], 0.0)
+
+    def test_filter_keeps_devices_even_when_not_in_train_config_fields(self) -> None:
+        # Simulates older rfdetr versions where TrainConfig didn't define `devices` or `strategy`
+        older_fields = {"dataset_dir", "output_dir", "epochs", "batch_size", "grad_accum_steps"}
+        raw = {
+            "dataset_dir": "/tmp/ds",
+            "output_dir": "/tmp/out",
+            "epochs": 2,
+            "batch_size": 4,
+            "grad_accum_steps": 1,
+            "devices": "auto",
+            "strategy": "ddp",
+            "train_log_sync_dist": True,
+        }
+        kept, dropped = filter_train_kwargs(raw, older_fields)
+        self.assertEqual(kept["devices"], "auto")
+        self.assertIn("strategy", dropped)
+        self.assertIn("train_log_sync_dist", dropped)
+
+    def test_wandb_graceful_fallback_when_api_key_missing(self) -> None:
+        cfg = self._sample_cfg()
+        args = parse_args([])
+        without_key = resolve_wandb_settings(cfg["logging"], args, "run-1", env={})
+        self.assertFalse(without_key["enabled"])
+        self.assertIn("WANDB_API_KEY", without_key["reason"])
+
+        with_key = resolve_wandb_settings(cfg["logging"], args, "run-1", env={"WANDB_API_KEY": "secret-test"})
+        self.assertTrue(with_key["enabled"])
+        self.assertEqual(with_key["project"], "ssl-rfdetr-pneumonia")
+        self.assertEqual(with_key["run"], "run-1")
+
+        args_disabled = parse_args(["--no-wandb"])
+        disabled = resolve_wandb_settings(cfg["logging"], args_disabled, "run-1", env={"WANDB_API_KEY": "secret-test"})
+        self.assertFalse(disabled["enabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()

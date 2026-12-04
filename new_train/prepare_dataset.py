@@ -1,38 +1,74 @@
-"""Build a deterministic COCO dataset from the labeled RSNA Stage 2 CSV."""
+"""Deterministic, natural-distribution COCO dataset preparation for RSNA Stage 2.
+
+Key guarantees:
+1. Natural class distribution: NO 1:1 balancing, NO oversampling, NO undersampling.
+   Both positive (Lung Opacity) and negative (no-box) images are preserved in every split.
+2. Constant 80/10/10 stratified split across runs:
+   - Unique patientId values are sorted before deterministic per-class shuffling.
+   - Split assignments and per-class train rankings are saved to a single manifest CSV
+     (rsna_split_manifest.csv) and reused verbatim on subsequent runs.
+3. Nested stratified train fractions (e.g. 0.25 <= 0.50 <= 0.75 <= 1.0):
+   - Larger fractions strictly contain smaller fractions.
+   - Validation and test splits are identical across all fractions and modes.
+4. Fast on Kaggle: uses symlinks (no 16 GB copy) and avoids slow full-directory FUSE scans.
+
+Usage:
+    python -m new_train.prepare_dataset --config configs/rfdetr_research.yaml
+    python -m new_train.prepare_dataset --config configs/rfdetr_research.yaml --fraction 0.25
+    python -m new_train.prepare_dataset --config configs/rfdetr_research.yaml \\
+        --output-dir /kaggle/working/rsna_coco_smoke --max-train-images 128 --max-valid-images 64
+"""
 
 from __future__ import annotations
 
 import argparse
 import csv
-import filecmp
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
+import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 
-DEFAULT_LABELS = Path(
-    "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/"
-    "rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"
-)
-DEFAULT_IMAGES = Path(
-    "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/"
-    "rsna-pneumonia-detection-challenge/stage_2_train_images_png"
-)
 SPLITS = ("train", "valid", "test")
-RATIOS = (0.8, 0.1, 0.1)
-MANIFEST_FIELDS = ("image_id", "target", "split", "group_id", "split_seed")
-SUBSET_FIELDS = ("image_id", "target", "rank_within_class", "selected", "fraction", "seed")
-TRAIN_FRACTIONS = (0.25, 0.50, 0.75, 1.0)
-PROGRESS_INTERVAL = 5000
+SPLIT_RATIOS = (0.8, 0.1, 0.1)
+MANIFEST_FIELDS = ("patientId", "target", "split", "train_rank", "split_seed")
+DEFAULT_IMAGE_SIZE = (1024, 1024)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+DEFAULT_LABELS_CANDIDATES = (
+    Path(
+        "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/"
+        "rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"
+    ),
+    Path(
+        "/kaggle/input/rsna-pneumonia-detection-challenge/"
+        "rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"
+    ),
+    Path("/kaggle/input/rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"),
+)
+
+DEFAULT_IMAGES_CANDIDATES = (
+    Path(
+        "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/"
+        "rsna-pneumonia-detection-challenge/stage_2_train_images_png"
+    ),
+    Path(
+        "/kaggle/input/rsna-pneumonia-detection-challenge/"
+        "rsna-pneumonia-detection-challenge/stage_2_train_images_png"
+    ),
+    Path("/kaggle/input/rsna-pneumonia-detection-challenge/stage_2_train_images_png"),
+)
 
 
 def sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -40,28 +76,54 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _target(value: str, line_number: int) -> int:
+def resolve_existing_path(explicit: Path | None, candidates: tuple[Path, ...], label: str) -> Path:
+    """Resolve an explicit path or auto-detect from known Kaggle mount locations."""
+    if explicit is not None and explicit.exists():
+        return explicit
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    tried = [str(explicit)] if explicit is not None else []
+    tried.extend(str(c) for c in candidates)
+    raise FileNotFoundError(f"Could not locate {label}. Checked:\n  " + "\n  ".join(tried))
+
+
+def load_yaml_config(config_path: Path) -> dict[str, Any]:
+    """Load YAML configuration lazily."""
     try:
-        parsed = int(float(value))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid Target at CSV line {line_number}: {value!r}") from exc
-    if parsed not in (0, 1):
-        raise ValueError(f"Target must be 0 or 1 at CSV line {line_number}")
-    return parsed
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML is required when using --config. Install it with: pip install pyyaml"
+        ) from exc
+    with config_path.open("r", encoding="utf-8") as stream:
+        data = yaml.safe_load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"YAML config must be a mapping: {config_path}")
+    return data
 
 
-def _finite_float(value: str, name: str, line_number: int) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid {name} at CSV line {line_number}: {value!r}") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"Non-finite {name} at CSV line {line_number}")
-    return parsed
+def read_png_dimensions(path: Path) -> tuple[int, int]:
+    """Read (width, height) from a PNG IHDR header without decoding pixel data."""
+    with path.open("rb") as stream:
+        header = stream.read(24)
+    if len(header) >= 24 and header[:8] == PNG_SIGNATURE and header[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", header[16:24])
+        if width > 0 and height > 0:
+            return int(width), int(height)
+    # Fallback to Pillow for non-PNG formats (e.g. JPEG)
+    from PIL import Image
+
+    with Image.open(path) as img:
+        width, height = img.size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions in {path}: {(width, height)}")
+    return int(width), int(height)
 
 
-def read_labels(labels_csv: Path) -> dict[str, dict[str, Any]]:
-    print(f"[prepare] Reading labels: {labels_csv}", flush=True)
+def read_rsna_labels(labels_csv: Path) -> dict[str, dict[str, Any]]:
+    """Parse RSNA stage_2_train_labels.csv into per-image records."""
+    print(f"[prepare] Reading labels CSV: {labels_csv}", flush=True)
     records: dict[str, dict[str, Any]] = {}
     with labels_csv.open("r", newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
@@ -69,529 +131,492 @@ def read_labels(labels_csv: Path) -> dict[str, dict[str, Any]]:
         if reader.fieldnames is None or not required.issubset(reader.fieldnames):
             raise ValueError(f"CSV must contain columns: {', '.join(sorted(required))}")
 
-        for line_number, row in enumerate(reader, start=2):
-            if (line_number - 1) % PROGRESS_INTERVAL == 0:
-                print(f"[prepare] Parsed {line_number - 1} label rows", flush=True)
-            image_id = (row.get("patientId") or "").strip()
-            if not image_id:
-                raise ValueError(f"Empty patientId at CSV line {line_number}")
-            target = _target(row.get("Target", ""), line_number)
-            current = records.setdefault(image_id, {"target": target, "boxes": []})
-            if current["target"] != target:
-                raise ValueError(f"Conflicting Target values for image {image_id}")
+        for line_no, row in enumerate(reader, start=2):
+            patient_id = (row.get("patientId") or "").strip()
+            if not patient_id:
+                raise ValueError(f"Empty patientId at line {line_no}")
 
-            coordinates = [row.get(key, "").strip() for key in ("x", "y", "width", "height")]
+            try:
+                target = int(float(row.get("Target", "")))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid Target at line {line_no}: {row.get('Target')!r}") from exc
+            if target not in (0, 1):
+                raise ValueError(f"Target must be 0 or 1 at line {line_no}, got {target}")
+
+            entry = records.setdefault(patient_id, {"target": target, "boxes": []})
+            if entry["target"] != target:
+                raise ValueError(f"Conflicting Target values for patientId={patient_id}")
+
+            coords = [(row.get(k) or "").strip() for k in ("x", "y", "width", "height")]
             if target == 1:
-                if any(not value for value in coordinates):
-                    raise ValueError(
-                        f"Positive image {image_id} has an empty box at CSV line {line_number}"
-                    )
-                x, y, width, height = (
-                    _finite_float(value, name, line_number)
-                    for value, name in zip(coordinates, ("x", "y", "width", "height"))
-                )
-                if width <= 0 or height <= 0:
-                    raise ValueError(
-                        f"Non-positive box size for image {image_id} at CSV line {line_number}"
-                    )
-                current["boxes"].append([x, y, width, height])
-            elif any(coordinates):
-                raise ValueError(
-                    f"Negative image {image_id} unexpectedly has a box at CSV line {line_number}"
-                )
+                if any(not val for val in coords):
+                    raise ValueError(f"Positive image {patient_id} has empty bbox at line {line_no}")
+                x, y, w, h = (float(val) for val in coords)
+                if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+                    raise ValueError(f"Invalid bbox {[x, y, w, h]} for {patient_id} at line {line_no}")
+                entry["boxes"].append([x, y, w, h])
+            elif any(coords):
+                raise ValueError(f"Negative image {patient_id} unexpectedly has bbox at line {line_no}")
 
     if not records:
         raise ValueError(f"No records found in {labels_csv}")
-    if any(record["target"] == 1 and not record["boxes"] for record in records.values()):
-        raise ValueError("At least one positive image has no bounding box")
-    print(
-        f"[prepare] Labels ready: {len(records)} images, "
-        f"{sum(record['target'] == 1 for record in records.values())} positive, "
-        f"{sum(record['target'] == 0 for record in records.values())} negative",
-        flush=True,
-    )
+
+    n_pos = sum(1 for r in records.values() if r["target"] == 1)
+    n_neg = len(records) - n_pos
+    print(f"[prepare] Parsed {len(records)} unique images ({n_pos} positive, {n_neg} negative)", flush=True)
     return records
 
 
-def index_images(images_dir: Path) -> dict[str, Path]:
-    if not images_dir.is_dir():
-        raise FileNotFoundError(f"Image directory does not exist: {images_dir}")
-    valid_suffixes = {".png", ".jpg", ".jpeg"}
-    images: dict[str, Path] = {}
-    print(f"[prepare] Indexing image files: {images_dir}", flush=True)
-    for seen, path in enumerate(images_dir.iterdir(), start=1):
-        if seen % PROGRESS_INTERVAL == 0:
-            print(f"[prepare] Inspected {seen} filesystem entries", flush=True)
-        if not path.is_file() or path.suffix.lower() not in valid_suffixes:
-            continue
-        if path.stem in images:
-            raise ValueError(f"Duplicate image stem {path.stem!r} in {images_dir}")
-        images[path.stem] = path
-    print(f"[prepare] Image index ready: {len(images)} images", flush=True)
-    return images
-
-
-def read_group_map(
-    path: Path | None,
-    records: dict[str, dict[str, Any]],
-    image_column: str,
-    group_column: str,
-) -> dict[str, str]:
-    if path is None:
-        return {image_id: image_id for image_id in records}
-
-    groups: dict[str, str] = {}
-    with path.open("r", newline="", encoding="utf-8-sig") as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames is None or not {image_column, group_column}.issubset(
-            reader.fieldnames
-        ):
-            raise ValueError(
-                f"Group map must contain columns {image_column!r} and {group_column!r}"
-            )
-        for line_number, row in enumerate(reader, start=2):
-            image_id = (row.get(image_column) or "").strip()
-            group_id = (row.get(group_column) or "").strip()
-            if not image_id or not group_id:
-                raise ValueError(f"Empty image/group ID at group-map line {line_number}")
-            if image_id in groups and groups[image_id] != group_id:
-                raise ValueError(f"Conflicting group IDs for image {image_id}")
-            groups[image_id] = group_id
-
-    missing = sorted(set(records) - set(groups))
-    if missing:
-        raise ValueError(f"Group map is missing {len(missing)} image IDs; examples: {missing[:5]}")
-    return {image_id: groups[image_id] for image_id in records}
-
-
-def allocate_counts(count: int, ratios: tuple[float, ...] = RATIOS) -> list[int]:
-    raw = [count * ratio for ratio in ratios]
-    allocated = [math.floor(value) for value in raw]
-    remainder_order = sorted(range(len(ratios)), key=lambda i: (-(raw[i] - allocated[i]), i))
-    for index in remainder_order[: count - sum(allocated)]:
-        allocated[index] += 1
-    if count >= len(ratios):
-        for empty_index in range(len(ratios)):
-            if allocated[empty_index] == 0:
+def allocate_counts(total: int, ratios: tuple[float, ...] = SPLIT_RATIOS) -> list[int]:
+    """Deterministically allocate integer counts summing to total."""
+    raw = [total * r for r in ratios]
+    allocated = [math.floor(v) for v in raw]
+    remainder = total - sum(allocated)
+    order = sorted(range(len(ratios)), key=lambda idx: (-(raw[idx] - allocated[idx]), idx))
+    for idx in order[:remainder]:
+        allocated[idx] += 1
+    if total >= len(ratios):
+        for idx in range(len(ratios)):
+            if allocated[idx] == 0:
                 donor = max(range(len(ratios)), key=lambda i: allocated[i])
                 if allocated[donor] > 1:
                     allocated[donor] -= 1
-                    allocated[empty_index] += 1
+                    allocated[idx] += 1
     return allocated
 
 
-def create_manifest(
-    records: dict[str, dict[str, Any]], groups: dict[str, str], seed: int
-) -> dict[str, str]:
-    group_images: dict[str, list[str]] = defaultdict(list)
-    for image_id in records:
-        group_images[groups[image_id]].append(image_id)
-
-    group_labels = {
-        group_id: int(any(records[image_id]["target"] == 1 for image_id in image_ids))
-        for group_id, image_ids in group_images.items()
-    }
-    split_by_group: dict[str, str] = {}
-    for label in (0, 1):
-        label_groups = sorted(
-            group_id for group_id, value in group_labels.items() if value == label
-        )
-        random.Random(seed + label).shuffle(label_groups)
-        counts = allocate_counts(len(label_groups))
-        start = 0
-        for split, count in zip(SPLITS, counts):
-            for group_id in label_groups[start : start + count]:
-                split_by_group[group_id] = split
-            start += count
-    return {image_id: split_by_group[groups[image_id]] for image_id in records}
-
-
-def save_manifest(
-    path: Path,
+def build_split_manifest(
     records: dict[str, dict[str, Any]],
-    groups: dict[str, str],
-    split_by_image: dict[str, str],
     seed: int,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as stream:
+) -> dict[str, dict[str, Any]]:
+    """Create a deterministic, natural-distribution 80/10/10 stratified split + nested train rank."""
+    split_by_id: dict[str, str] = {}
+    train_rank_by_id: dict[str, int] = {}
+
+    for target in (0, 1):
+        # Sort alphabetically first so the split is 100% independent of CSV row ordering.
+        ids = sorted(pid for pid, rec in records.items() if rec["target"] == target)
+        rng = random.Random(seed + target)
+        rng.shuffle(ids)
+
+        counts = allocate_counts(len(ids), SPLIT_RATIOS)
+        cursor = 0
+        for split_name, count in zip(SPLITS, counts):
+            chunk = ids[cursor : cursor + count]
+            for pid in chunk:
+                split_by_id[pid] = split_name
+            cursor += count
+
+        # Deterministic per-class ranking inside train so 25% ⊂ 50% ⊂ 75% ⊂ 100%.
+        train_ids = sorted(pid for pid in ids if split_by_id[pid] == "train")
+        rank_rng = random.Random(seed + 100 + target)
+        rank_rng.shuffle(train_ids)
+        for rank_idx, pid in enumerate(train_ids, start=1):
+            train_rank_by_id[pid] = rank_idx
+
+    manifest: dict[str, dict[str, Any]] = {}
+    for pid in sorted(records):
+        manifest[pid] = {
+            "patientId": pid,
+            "target": records[pid]["target"],
+            "split": split_by_id[pid],
+            "train_rank": train_rank_by_id.get(pid, 0),
+            "split_seed": seed,
+        }
+    return manifest
+
+
+def save_manifest(manifest_path: Path, manifest: dict[str, dict[str, Any]]) -> None:
+    """Atomically write the split manifest CSV."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    with tmp_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=MANIFEST_FIELDS)
         writer.writeheader()
-        for image_id in sorted(records):
-            writer.writerow(
-                {
-                    "image_id": image_id,
-                    "target": records[image_id]["target"],
-                    "split": split_by_image[image_id],
-                    "group_id": groups[image_id],
-                    "split_seed": seed,
-                }
-            )
+        for pid in sorted(manifest):
+            writer.writerow(manifest[pid])
+    tmp_path.replace(manifest_path)
 
 
 def load_manifest(
-    path: Path, records: dict[str, dict[str, Any]], groups: dict[str, str]
-) -> dict[str, str]:
-    split_by_image: dict[str, str] = {}
-    with path.open("r", newline="", encoding="utf-8-sig") as stream:
+    manifest_path: Path,
+    records: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Load an existing split manifest and validate exact alignment with labels CSV."""
+    manifest: dict[str, dict[str, Any]] = {}
+    with manifest_path.open("r", newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
         if reader.fieldnames is None or not set(MANIFEST_FIELDS).issubset(reader.fieldnames):
-            raise ValueError(f"Manifest must contain: {', '.join(MANIFEST_FIELDS)}")
+            raise ValueError(f"Manifest {manifest_path} must contain columns: {', '.join(MANIFEST_FIELDS)}")
         for row in reader:
-            image_id = (row.get("image_id") or "").strip()
-            if image_id in split_by_image:
-                raise ValueError(f"Duplicate image ID in manifest: {image_id}")
+            pid = (row.get("patientId") or "").strip()
+            if pid in manifest:
+                raise ValueError(f"Duplicate patientId in manifest: {pid}")
             split = (row.get("split") or "").strip()
             if split not in SPLITS:
-                raise ValueError(f"Invalid split {split!r} for image {image_id}")
-            split_by_image[image_id] = split
+                raise ValueError(f"Invalid split {split!r} in manifest for {pid}")
+            target = int(row["target"])
+            train_rank = int(row["train_rank"])
+            split_seed = int(row["split_seed"])
+            if pid in records and records[pid]["target"] != target:
+                raise ValueError(f"Target mismatch between manifest and labels CSV for {pid}")
+            manifest[pid] = {
+                "patientId": pid,
+                "target": target,
+                "split": split,
+                "train_rank": train_rank,
+                "split_seed": split_seed,
+            }
 
-            if image_id not in records:
-                continue
-            try:
-                manifest_target = int(row["target"])
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid target in manifest for image {image_id}") from exc
-            if manifest_target != records[image_id]["target"]:
-                raise ValueError(f"Target mismatch between manifest and labels for {image_id}")
-            if row["group_id"] != groups[image_id]:
-                raise ValueError(f"Group ID mismatch between manifest and mapping for {image_id}")
-
-    if set(split_by_image) != set(records):
-        missing = sorted(set(records) - set(split_by_image))
-        extra = sorted(set(split_by_image) - set(records))
+    if set(manifest.keys()) != set(records.keys()):
+        missing = len(set(records) - set(manifest))
+        extra = len(set(manifest) - set(records))
         raise ValueError(
-            f"Manifest image IDs do not match labels (missing={len(missing)}, extra={len(extra)})"
+            f"Manifest patientIds do not match labels CSV (missing={missing}, extra={extra}). "
+            "Make sure you are using the matching RSNA dataset and manifest."
         )
-    return split_by_image
+    return manifest
 
 
-def stratified_cap(
-    image_ids: list[str], records: dict[str, dict[str, Any]], cap: int | None, seed: int
+def select_nested_train_fraction(
+    manifest: dict[str, dict[str, Any]],
+    fraction: float,
 ) -> list[str]:
-    if cap is None or cap >= len(image_ids):
-        return sorted(image_ids)
-    if cap <= 0:
-        raise ValueError("Image caps must be positive")
+    """Select a nested, natural-ratio stratified fraction of the train split."""
+    if not (0.0 < fraction <= 1.0):
+        raise ValueError(f"fraction must be in (0, 1], got {fraction}")
 
-    by_target: dict[int, list[str]] = defaultdict(list)
-    for image_id in image_ids:
-        by_target[records[image_id]["target"]].append(image_id)
-    labels = sorted(by_target)
-    if cap < len(labels):
-        raise ValueError(f"Cap {cap} is too small to include each class in this split")
+    train_entries = [entry for entry in manifest.values() if entry["split"] == "train"]
+    if fraction >= 1.0 - 1e-12:
+        return sorted(entry["patientId"] for entry in train_entries)
 
-    class_ratios = tuple(len(by_target[label]) / len(image_ids) for label in labels)
-    class_counts = allocate_counts(cap, class_ratios)
-    selected: list[str] = []
-    for index, label in enumerate(labels):
-        candidates = sorted(by_target[label])
-        random.Random(seed + index).shuffle(candidates)
-        selected.extend(candidates[: class_counts[index]])
+    counts_by_target: dict[int, int] = defaultdict(int)
+    for entry in train_entries:
+        counts_by_target[entry["target"]] += 1
+
+    cutoffs = {
+        target: max(1, math.floor(count * fraction))
+        for target, count in counts_by_target.items()
+    }
+    selected = [
+        entry["patientId"]
+        for entry in train_entries
+        if 1 <= entry["train_rank"] <= cutoffs[entry["target"]]
+    ]
     return sorted(selected)
 
 
-def rank_train_images(
-    image_ids: list[str], records: dict[str, dict[str, Any]], seed: int
-) -> dict[str, int]:
-    """Assign a deterministic, class-stratified order used by every fraction."""
-    ranks: dict[str, int] = {}
-    for target in (0, 1):
-        candidates = sorted(
-            image_id for image_id in image_ids if records[image_id]["target"] == target
-        )
-        random.Random(seed + target).shuffle(candidates)
-        ranks.update({image_id: rank for rank, image_id in enumerate(candidates, start=1)})
-    return ranks
-
-
-def select_train_fraction(
-    image_ids: list[str], records: dict[str, dict[str, Any]], fraction: float, seed: int
-) -> tuple[list[str], dict[str, int]]:
-    if not 0 < fraction <= 1:
-        raise ValueError("--train-fraction must be greater than 0 and at most 1")
-    ranks = rank_train_images(image_ids, records, seed)
-    counts = {
-        target: sum(records[image_id]["target"] == target for image_id in image_ids)
-        for target in (0, 1)
-    }
-    selected = [
-        image_id
-        for image_id in image_ids
-        if ranks[image_id] <= max(1, math.floor(counts[records[image_id]["target"]] * fraction))
-    ]
-    return sorted(selected), ranks
-
-
-def save_subset_manifest(
-    path: Path,
-    image_ids: list[str],
+def stratified_cap(
+    patient_ids: list[str],
     records: dict[str, dict[str, Any]],
-    ranks: dict[str, int],
-    selected_ids: list[str],
-    fraction: float,
+    cap: int | None,
     seed: int,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    selected = set(selected_ids)
-    with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=SUBSET_FIELDS)
-        writer.writeheader()
-        for image_id in sorted(image_ids):
-            writer.writerow(
-                {
-                    "image_id": image_id,
-                    "target": records[image_id]["target"],
-                    "rank_within_class": ranks[image_id],
-                    "selected": image_id in selected,
-                    "fraction": fraction,
-                    "seed": seed,
-                }
-            )
+) -> list[str]:
+    """Optional stratified image cap for smoke tests (preserves positive & negative ratio)."""
+    if cap is None or cap >= len(patient_ids):
+        return sorted(patient_ids)
+    if cap <= 0:
+        raise ValueError(f"Image cap must be positive, got {cap}")
+
+    by_target: dict[int, list[str]] = defaultdict(list)
+    for pid in patient_ids:
+        by_target[records[pid]["target"]].append(pid)
+
+    targets = sorted(by_target.keys())
+    if cap < len(targets):
+        raise ValueError(f"Cap {cap} is too small to include all classes ({targets})")
+
+    ratios = tuple(len(by_target[t]) / len(patient_ids) for t in targets)
+    counts = allocate_counts(cap, ratios)
+
+    selected: list[str] = []
+    for idx, target in enumerate(targets):
+        candidates = sorted(by_target[target])
+        random.Random(seed + idx).shuffle(candidates)
+        selected.extend(candidates[: counts[idx]])
+    return sorted(selected)
 
 
-def read_image_size(path: Path) -> tuple[int, int]:
-    try:
-        from PIL import Image
-    except ImportError as exc:
-        raise RuntimeError(
-            "Pillow is required by this preparation script; install it in Kaggle."
-        ) from exc
-    with Image.open(path) as image:
-        width, height = image.size
-    if width <= 0 or height <= 0:
-        raise ValueError(f"Invalid image dimensions in {path}")
-    return width, height
+def find_source_image(images_dir: Path, patient_id: str) -> Path:
+    """Locate a patient's image file directly without scanning the whole directory."""
+    for ext in (".png", ".jpg", ".jpeg"):
+        candidate = images_dir / f"{patient_id}{ext}"
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Image not found for patientId={patient_id} in {images_dir}")
 
 
-def link_image(source: Path, destination: Path, copy_images: bool) -> None:
-    if destination.exists() or destination.is_symlink():
-        if destination.is_symlink() and destination.resolve() == source.resolve():
+def link_or_copy_image(src: Path, dst: Path, copy_images: bool) -> None:
+    """Symlink image (fast, zero extra disk on Kaggle) or copy if requested/unsupported."""
+    if dst.is_symlink():
+        if dst.resolve() == src.resolve():
             return
-        if (
-            copy_images
-            and destination.is_file()
-            and source.is_file()
-            and filecmp.cmp(source, destination, shallow=False)
-        ):
-            return
-        raise FileExistsError(
-            f"Refusing to replace existing image {destination}; use a fresh output directory"
-        )
-    if copy_images:
-        shutil.copy2(source, destination)
+        dst.unlink()
+    elif dst.exists():
         return
-    try:
-        destination.symlink_to(source.resolve())
-    except OSError as exc:
-        raise OSError(
-            f"Could not create symlink {destination} -> {source}. "
-            "On systems without symlink permission, retry with --copy-images."
-        ) from exc
+
+    if not copy_images:
+        try:
+            os.symlink(src.resolve(), dst)
+            return
+        except (OSError, NotImplementedError):
+            pass
+    shutil.copy2(src, dst)
 
 
-def export_split(
+def export_coco_split(
     output_dir: Path,
-    split: str,
-    selected_ids: list[str],
+    split_name: str,
+    patient_ids: list[str],
     records: dict[str, dict[str, Any]],
-    image_index: dict[str, Path],
-    copy_images: bool,
-    progress_interval: int = 500,
+    images_dir: Path,
+    copy_images: bool = False,
+    verify_all_sizes: bool = False,
+    progress_every: int = 1000,
 ) -> dict[str, int]:
-    split_dir = output_dir / split
+    """Export one split (train/valid/test) into RF-DETR COCO directory layout."""
+    split_dir = output_dir / split_name
     split_dir.mkdir(parents=True, exist_ok=True)
-    images_json: list[dict[str, Any]] = []
-    annotations: list[dict[str, Any]] = []
-    positives = negatives = annotation_id = 0
 
-    for coco_image_id, source_id in enumerate(selected_ids, start=1):
-        if coco_image_id == 1 or coco_image_id % progress_interval == 0:
-            print(
-                f"[prepare] Exporting {split}: {coco_image_id}/{len(selected_ids)} images",
-                flush=True,
-            )
-        source = image_index[source_id]
-        filename = f"{source_id}{source.suffix.lower()}"
-        link_image(source, split_dir / filename, copy_images)
-        width, height = read_image_size(source)
+    # Probe first few images to detect default resolution fast (avoids 26k FUSE opens on Kaggle).
+    default_w, default_h = DEFAULT_IMAGE_SIZE
+    if patient_ids:
+        sample_sizes = set()
+        for pid in patient_ids[: min(5, len(patient_ids))]:
+            src = find_source_image(images_dir, pid)
+            sample_sizes.add(read_png_dimensions(src))
+        if len(sample_sizes) == 1:
+            default_w, default_h = next(iter(sample_sizes))
+        else:
+            # Mixed image dimensions detected -> read exact header for every image.
+            verify_all_sizes = True
+
+    images_json: list[dict[str, Any]] = []
+    annotations_json: list[dict[str, Any]] = []
+    annotation_id = 0
+    positives = 0
+    negatives = 0
+    total = len(patient_ids)
+
+    for idx, pid in enumerate(patient_ids, start=1):
+        if idx == 1 or idx % progress_every == 0 or idx == total:
+            print(f"[prepare] Exporting {split_name}: {idx}/{total}", flush=True)
+
+        src = find_source_image(images_dir, pid)
+        filename = src.name
+        link_or_copy_image(src, split_dir / filename, copy_images=copy_images)
+
+        rec = records[pid]
+        boxes = rec["boxes"]
+
+        if verify_all_sizes:
+            width, height = read_png_dimensions(src)
+        else:
+            width, height = default_w, default_h
+            # Safety check: if any box exceeds default size, read exact image header.
+            if any(x + w > width or y + h > height for x, y, w, h in boxes):
+                width, height = read_png_dimensions(src)
+
         images_json.append(
-            {"id": coco_image_id, "file_name": filename, "width": width, "height": height}
+            {
+                "id": idx,
+                "file_name": filename,
+                "width": width,
+                "height": height,
+            }
         )
 
-        image_record = records[source_id]
-        if image_record["target"] == 0:
+        if rec["target"] == 0:
             negatives += 1
             continue
+
         positives += 1
-        for x, y, box_width, box_height in image_record["boxes"]:
-            if x < 0 or y < 0 or x + box_width > width or y + box_height > height:
+        for x, y, bw, bh in boxes:
+            if x < 0 or y < 0 or x + bw > width + 1e-3 or y + bh > height + 1e-3:
                 raise ValueError(
-                    f"Box outside image bounds for {source_id}: "
-                    f"box={[x, y, box_width, box_height]}, image={(width, height)}"
+                    f"Bounding box out of bounds for {pid}: box={[x, y, bw, bh]}, size={(width, height)}"
                 )
             annotation_id += 1
-            annotations.append(
+            annotations_json.append(
                 {
                     "id": annotation_id,
-                    "image_id": coco_image_id,
+                    "image_id": idx,
                     "category_id": 1,
-                    "bbox": [x, y, box_width, box_height],
-                    "area": box_width * box_height,
+                    "bbox": [x, y, bw, bh],
+                    "area": bw * bh,
                     "iscrowd": 0,
                 }
             )
 
     coco = {
-        "info": {"description": f"RSNA Pneumonia Stage 2 {split} split", "version": "1.0"},
+        "info": {
+            "description": f"RSNA Pneumonia Detection Challenge Stage 2 - {split_name} (natural distribution)",
+            "version": "1.0",
+        },
         "licenses": [],
         "images": images_json,
-        "categories": [{"id": 1, "name": "Lung Opacity", "supercategory": "finding"}],
-        "annotations": annotations,
+        "categories": [
+            {"id": 1, "name": "Lung Opacity", "supercategory": "pathology"},
+        ],
+        "annotations": annotations_json,
     }
-    with (split_dir / "_annotations.coco.json").open("w", encoding="utf-8") as stream:
+
+    ann_path = split_dir / "_annotations.coco.json"
+    with ann_path.open("w", encoding="utf-8") as stream:
         json.dump(coco, stream, separators=(",", ":"))
-    return {"images": len(images_json), "positive_images": positives, "negative_images": negatives,
-            "boxes": len(annotations)}
+
+    return {
+        "images": len(images_json),
+        "positive_images": positives,
+        "negative_images": negatives,
+        "boxes": len(annotations_json),
+    }
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--labels-csv", type=Path, default=DEFAULT_LABELS)
-    parser.add_argument("--images-dir", type=Path, default=DEFAULT_IMAGES)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--manifest-path", type=Path)
-    parser.add_argument(
-        "--seed", type=int, default=42, help="Used only when creating a new manifest"
-    )
-    parser.add_argument("--group-map-csv", type=Path)
-    parser.add_argument("--group-map-image-column", default="image_id")
-    parser.add_argument("--group-map-group-column", default="group_id")
-    parser.add_argument("--splits", nargs="+", choices=SPLITS, default=["train", "valid"])
-    parser.add_argument("--max-train-images", type=int)
-    parser.add_argument("--max-valid-images", type=int)
-    parser.add_argument("--max-test-images", type=int)
-    parser.add_argument(
-        "--train-fraction",
-        type=float,
-        default=1.0,
-        choices=TRAIN_FRACTIONS,
-        help="Nested fraction of the fixed train split to export (e.g. 0.25, 0.5, 0.75, 1.0)",
-    )
-    parser.add_argument(
-        "--copy-images",
-        action="store_true",
-        help="Copy instead of symlinking source images",
-    )
-    parser.add_argument(
-        "--progress-every", type=int, default=500,
-        help="Print split export progress after this many images",
-    )
-    return parser.parse_args()
+def prepare_coco_dataset(
+    labels_csv: Path,
+    images_dir: Path,
+    output_dir: Path,
+    manifest_path: Path,
+    fraction: float = 1.0,
+    seed: int = 42,
+    splits: tuple[str, ...] = SPLITS,
+    max_train_images: int | None = None,
+    max_valid_images: int | None = None,
+    max_test_images: int | None = None,
+    copy_images: bool = False,
+    verify_all_sizes: bool = False,
+) -> dict[str, Any]:
+    """End-to-end dataset preparation returning dataset_summary dict."""
+    records = read_rsna_labels(labels_csv)
 
-
-def main() -> int:
-    args = parse_args()
-    if len(set(args.splits)) != len(args.splits):
-        raise ValueError("--splits contains duplicates")
-    for cap in (args.max_train_images, args.max_valid_images, args.max_test_images):
-        if cap is not None and cap <= 0:
-            raise ValueError("Image caps must be positive")
-    if args.progress_every <= 0:
-        raise ValueError("--progress-every must be positive")
-
-    print(
-        f"[prepare] Starting one dataset preparation pass; train fraction="
-        f"{args.train_fraction:.0%}, splits={','.join(args.splits)}",
-        flush=True,
-    )
-    records = read_labels(args.labels_csv)
-    image_index = index_images(args.images_dir)
-    missing_images = sorted(set(records) - set(image_index))
-    if missing_images:
-        raise FileNotFoundError(
-            f"{len(missing_images)} labeled images are missing; examples: {missing_images[:5]}"
-        )
-    print("[prepare] Assigning fixed train/valid/test membership", flush=True)
-    groups = read_group_map(
-        args.group_map_csv,
-        records,
-        args.group_map_image_column,
-        args.group_map_group_column,
-    )
-    manifest_path = args.manifest_path or args.output_dir.parent / "rsna_split_manifest.csv"
-    if manifest_path.exists():
-        split_by_image = load_manifest(manifest_path, records, groups)
-        created_manifest = False
+    if manifest_path.is_file():
+        print(f"[prepare] Reusing existing split manifest: {manifest_path}", flush=True)
+        manifest = load_manifest(manifest_path, records)
+        manifest_created = False
     else:
-        split_by_image = create_manifest(records, groups, args.seed)
-        save_manifest(manifest_path, records, groups, split_by_image, args.seed)
-        created_manifest = True
+        print(f"[prepare] Creating new fixed 80/10/10 manifest (seed={seed}): {manifest_path}", flush=True)
+        manifest = build_split_manifest(records, seed=seed)
+        save_manifest(manifest_path, manifest)
+        manifest_created = True
 
-    cap_by_split = {
-        "train": args.max_train_images,
-        "valid": args.max_valid_images,
-        "test": args.max_test_images,
+    caps = {
+        "train": max_train_images,
+        "valid": max_valid_images,
+        "test": max_test_images,
     }
-    summary: dict[str, Any] = {
-        "source_labels_csv": str(args.labels_csv),
-        "source_images_dir": str(args.images_dir),
-        "manifest_path": str(manifest_path),
-        "manifest_sha256": sha256_file(manifest_path),
-        "labels_csv_sha256": sha256_file(args.labels_csv),
-        "manifest_created_this_run": created_manifest,
-        "split_seed": args.seed if created_manifest else "read from manifest",
-        "split_strategy": "stratified_group" if args.group_map_csv else "stratified_image_id",
-        "train_fraction": args.train_fraction,
-        "fraction_seed": args.seed,
-        "exported_splits": {},
-    }
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    for split in args.splits:
-        ids = sorted(
-            image_id for image_id, assigned in split_by_image.items() if assigned == split
-        )
-        if split == "train":
-            ids, ranks = select_train_fraction(ids, records, args.train_fraction, args.seed)
-            subset_manifest = args.output_dir / "train_fraction_manifest.csv"
-            save_subset_manifest(
-                subset_manifest,
-                [image_id for image_id, assigned in split_by_image.items() if assigned == "train"],
-                records,
-                ranks,
-                ids,
-                args.train_fraction,
-                args.seed,
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    exported: dict[str, dict[str, int]] = {}
+
+    for split_name in splits:
+        if split_name == "train":
+            ids = select_nested_train_fraction(manifest, fraction)
+        else:
+            ids = sorted(
+                entry["patientId"]
+                for entry in manifest.values()
+                if entry["split"] == split_name
             )
-            summary["train_fraction_manifest"] = str(subset_manifest)
-        cap_seed = args.seed + SPLITS.index(split) * 1009
-        ids = stratified_cap(ids, records, cap_by_split[split], cap_seed)
-        split_summary = export_split(
-            args.output_dir, split, ids, records, image_index, args.copy_images,
-            args.progress_every,
+
+        cap_seed = seed + SPLITS.index(split_name) * 1009
+        ids = stratified_cap(ids, records, caps[split_name], seed=cap_seed)
+
+        stats = export_coco_split(
+            output_dir=output_dir,
+            split_name=split_name,
+            patient_ids=ids,
+            records=records,
+            images_dir=images_dir,
+            copy_images=copy_images,
+            verify_all_sizes=verify_all_sizes,
         )
-        summary["exported_splits"][split] = split_summary
+        exported[split_name] = stats
+        pos_pct = (100.0 * stats["positive_images"] / stats["images"]) if stats["images"] else 0.0
         print(
-            f"{split}: {split_summary['images']} images, "
-            f"{split_summary['positive_images']} positive, "
-            f"{split_summary['negative_images']} negative, "
-            f"{split_summary['boxes']} boxes",
+            f"[prepare] {split_name}: {stats['images']} images "
+            f"({stats['positive_images']} pos [{pos_pct:.1f}%], "
+            f"{stats['negative_images']} neg, {stats['boxes']} boxes)",
             flush=True,
         )
 
-    summary["train_fraction_manifest_sha256"] = (
-        sha256_file(args.output_dir / "train_fraction_manifest.csv")
-        if "train" in args.splits
-        else None
-    )
-    summary["manifest_split_counts"] = {
-        split: sum(value == split for value in split_by_image.values()) for split in SPLITS
+    summary = {
+        "balanced": False,
+        "split_strategy": "stratified_natural_80_10_10",
+        "split_seed": int(next(iter(manifest.values()))["split_seed"]),
+        "train_fraction": float(fraction),
+        "manifest_path": str(manifest_path),
+        "manifest_created_this_run": manifest_created,
+        "manifest_sha256": sha256_file(manifest_path),
+        "labels_csv": str(labels_csv),
+        "labels_csv_sha256": sha256_file(labels_csv),
+        "images_dir": str(images_dir),
+        "output_dir": str(output_dir),
+        "caps": caps,
+        "splits": exported,
     }
-    with (args.output_dir / "dataset_summary.json").open("w", encoding="utf-8") as stream:
+
+    summary_path = output_dir / "dataset_summary.json"
+    with summary_path.open("w", encoding="utf-8") as stream:
         json.dump(summary, stream, indent=2, sort_keys=True)
         stream.write("\n")
-    print(f"COCO dataset: {args.output_dir}", flush=True)
-    print(f"Split manifest: {manifest_path}", flush=True)
+
+    print(f"[prepare] Done! Dataset ready at: {output_dir}", flush=True)
+    print(f"[prepare] Split manifest SHA-256: {summary['manifest_sha256'][:16]}...", flush=True)
+    return summary
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Prepare fixed, natural-distribution RSNA COCO dataset")
+    parser.add_argument("--config", type=Path, default=None, help="Path to YAML config (e.g. configs/rfdetr_research.yaml)")
+    parser.add_argument("--labels-csv", type=Path, default=None, help="Path to stage_2_train_labels.csv")
+    parser.add_argument("--images-dir", type=Path, default=None, help="Path to stage_2_train_images_png")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Output COCO dataset directory")
+    parser.add_argument("--manifest-path", type=Path, default=None, help="Shared split manifest CSV path")
+    parser.add_argument("--fraction", type=float, default=None, help="Train data fraction in (0, 1], e.g. 0.25, 0.5, 0.75, 1.0")
+    parser.add_argument("--seed", type=int, default=None, help="Split seed (used only when creating a new manifest)")
+    parser.add_argument("--splits", nargs="+", choices=SPLITS, default=list(SPLITS))
+    parser.add_argument("--max-train-images", type=int, default=None, help="Optional cap for smoke testing")
+    parser.add_argument("--max-valid-images", type=int, default=None, help="Optional cap for smoke testing")
+    parser.add_argument("--max-test-images", type=int, default=None, help="Optional cap for smoke testing")
+    parser.add_argument("--copy-images", action="store_true", help="Copy images instead of symlinking")
+    parser.add_argument("--verify-all-sizes", action="store_true", help="Read PNG header of every image")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = load_yaml_config(args.config) if args.config else {}
+    data_cfg = cfg.get("data", {})
+    train_cfg = cfg.get("training", {})
+
+    labels_arg = args.labels_csv or (Path(data_cfg["train_labels_csv"]) if data_cfg.get("train_labels_csv") else None)
+    images_arg = args.images_dir or (Path(data_cfg["image_dir"]) if data_cfg.get("image_dir") else None)
+
+    labels_csv = resolve_existing_path(labels_arg, DEFAULT_LABELS_CANDIDATES, "stage_2_train_labels.csv")
+    images_dir = resolve_existing_path(images_arg, DEFAULT_IMAGES_CANDIDATES, "stage_2_train_images_png")
+
+    output_dir = args.output_dir or Path(data_cfg.get("dataset_dir", "/kaggle/working/dataset_coco_new"))
+    manifest_path = args.manifest_path or Path(
+        data_cfg.get("split_manifest", "/kaggle/working/rsna_split_manifest.csv")
+    )
+    fraction = float(args.fraction if args.fraction is not None else data_cfg.get("data_fraction", 1.0))
+    seed = int(args.seed if args.seed is not None else train_cfg.get("seed", 42))
+
+    prepare_coco_dataset(
+        labels_csv=labels_csv,
+        images_dir=images_dir,
+        output_dir=output_dir,
+        manifest_path=manifest_path,
+        fraction=fraction,
+        seed=seed,
+        splits=tuple(args.splits),
+        max_train_images=args.max_train_images,
+        max_valid_images=args.max_valid_images,
+        max_test_images=args.max_test_images,
+        copy_images=args.copy_images,
+        verify_all_sizes=args.verify_all_sizes,
+    )
     return 0
 
 

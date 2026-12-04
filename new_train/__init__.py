@@ -1,1 +1,1 @@
-"""Research pipeline for reproducible RSNA RF-DETR experiments."""
+"""New reproducible RF-DETR training pipeline for RSNA Pneumonia Detection."""

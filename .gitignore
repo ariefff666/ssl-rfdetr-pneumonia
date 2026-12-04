@@ -34,7 +34,6 @@ outputs/
 checkpoints/
 wandb/
 docs/*
-!docs/proposal_skripsi_muhammad_arief_pratama.md
 *.pth
 *.pt
 *.onnx

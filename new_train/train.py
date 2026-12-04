@@ -1,77 +1,67 @@
-"""Reproducible, resumable RF-DETR training for the RSNA experiments."""
+"""Simple, clean RF-DETR Small multi-GPU (DDP) training entrypoint.
+
+Built directly on the official RF-DETR Python API (`RFDETRSmall` + `model.train(...)`)
+to verify deadlock-free multi-GPU training on Kaggle (2x T4) with a fixed,
+natural-distribution RSNA COCO dataset and Weights & Biases (CoreWeave Forge) logging.
+
+Usage (single GPU):
+    python -m new_train.train --config configs/rfdetr_research.yaml
+
+Usage (multi-GPU DDP on Kaggle T4x2):
+    torchrun --standalone --nproc_per_node=2 -m new_train.train \
+        --config configs/rfdetr_research.yaml
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import inspect
 import json
 import os
 import platform
+import random
+import subprocess
 import sys
-import time
+import warnings
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
 
-FRACTIONS = (0.25, 0.50, 0.75, 1.0)
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() != "" else default
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("baseline", "ssl", "supervised"), required=True)
-    parser.add_argument("--dataset-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--fraction", type=float, choices=FRACTIONS, required=True)
-    parser.add_argument("--ssl-checkpoint", type=Path)
-    parser.add_argument("--supervised-checkpoint", type=Path)
-    parser.add_argument("--epochs", type=int, default=100, help="Total epochs for the whole experiment")
-    parser.add_argument("--session-epochs", type=int, default=40, help="Maximum epochs in this Kaggle session")
-    parser.add_argument(
-        "--session-minutes",
-        type=int,
-        default=600,
-        help="Request a clean stop at the next epoch boundary after this many minutes",
-    )
-    parser.add_argument("--batch-size", type=int, default=2, help="Per-GPU batch size")
-    parser.add_argument("--grad-accum-steps", type=int, default=4)
-    parser.add_argument("--resolution", type=int, default=512)
-    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers per rank")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--wandb-project", default="rfdetr-rsna-research")
-    parser.add_argument("--wandb-entity", default=os.environ.get("WANDB_ENTITY"))
-    parser.add_argument("--no-wandb", action="store_true", help="Train with local CSV logs only")
-    return parser.parse_args()
+def get_rank() -> int:
+    return _env_int("RANK", 0)
 
 
-def rank() -> int:
-    return int(os.environ.get("RANK", "0"))
+def get_local_rank() -> int:
+    return _env_int("LOCAL_RANK", 0)
 
 
-def inspect_coco_split(dataset_dir: Path, split: str) -> dict[str, int]:
-    annotation_path = dataset_dir / split / "_annotations.coco.json"
-    if not annotation_path.is_file():
-        raise FileNotFoundError(f"Missing COCO annotations: {annotation_path}")
-    with annotation_path.open("r", encoding="utf-8") as stream:
-        coco = json.load(stream)
-    images = coco.get("images", [])
-    annotations = coco.get("annotations", [])
-    if not images:
-        raise ValueError(f"The {split} split has no images")
-    image_ids = {image["id"] for image in images}
-    positive_ids = {annotation["image_id"] for annotation in annotations}
-    if not positive_ids.issubset(image_ids):
-        raise ValueError(f"The {split} annotations reference missing image IDs")
-    for image in images:
-        image_path = dataset_dir / split / image["file_name"]
-        if not image_path.is_file():
-            raise FileNotFoundError(f"COCO image is missing or broken: {image_path}")
-    return {
-        "images": len(images),
-        "positive_images": len(positive_ids),
-        "negative_images": len(images) - len(positive_ids),
-        "boxes": len(annotations),
-    }
+def get_world_size() -> int:
+    return _env_int("WORLD_SIZE", 1)
+
+
+def is_main_process() -> bool:
+    return get_rank() == 0
+
+
+def load_yaml_config(config_path: Path) -> dict[str, Any]:
+    """Load YAML configuration file."""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML is required to read YAML config. Install with: pip install pyyaml"
+        ) from exc
+    with config_path.open("r", encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Invalid YAML config (expected mapping): {config_path}")
+    return cfg
 
 
 def package_version(name: str) -> str | None:
@@ -81,363 +71,420 @@ def package_version(name: str) -> str | None:
         return None
 
 
-def research_code_sha256() -> str:
-    digest = hashlib.sha256()
-    pipeline_root = Path(__file__).resolve().parents[1]
-    paths = (
-        Path(__file__).resolve(),
-        Path(__file__).with_name("backbones.py"),
-        Path(__file__).with_name("prepare_dataset.py"),
-        Path(__file__).with_name("evaluate.py"),
-        Path(__file__).with_name("run_notebook.py"),
-        pipeline_root / "scripts" / "run_new_train.sh",
-        pipeline_root / "configs" / "rfdetr_research.yaml",
-    )
-    for path in paths:
-        digest.update(path.name.encode("utf-8"))
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
-def stable_run_id(output_dir: Path, mode: str, fraction: float, seed: int) -> str:
-    identity = f"{output_dir.resolve()}|{mode}|{fraction:.2f}|{seed}"
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
-
-
-def read_completed_epochs(output_dir: Path) -> int:
-    progress_path = output_dir / "progress.json"
-    if not progress_path.is_file():
-        return 0
+def git_commit_hash(repo_root: Path) -> str | None:
     try:
-        return int(json.loads(progress_path.read_text(encoding="utf-8"))["completed_epochs"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid progress file: {progress_path}") from exc
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
 
 
-def write_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
-    temporary.replace(path)
+def inspect_coco_split(dataset_dir: Path, split: str) -> dict[str, int]:
+    """Validate COCO split structure and return basic image/box counts."""
+    ann_path = dataset_dir / split / "_annotations.coco.json"
+    if not ann_path.is_file():
+        raise FileNotFoundError(f"Missing COCO annotation file: {ann_path}")
+
+    with ann_path.open("r", encoding="utf-8") as stream:
+        coco = json.load(stream)
+
+    images = coco.get("images", [])
+    annotations = coco.get("annotations", [])
+    if not images:
+        raise ValueError(f"COCO split '{split}' has 0 images: {ann_path}")
+
+    image_ids = {img["id"] for img in images}
+    pos_image_ids = {ann["image_id"] for ann in annotations}
+    if not pos_image_ids.issubset(image_ids):
+        raise ValueError(f"COCO split '{split}' has annotations pointing to unknown image IDs")
+
+    # Spot-check first and last images so broken symlinks fail fast before DDP starts.
+    check_indices = sorted({0, len(images) - 1})
+    for idx in check_indices:
+        img_path = dataset_dir / split / images[idx]["file_name"]
+        if not img_path.exists():
+            raise FileNotFoundError(f"Broken or missing image in '{split}': {img_path}")
+
+    return {
+        "images": len(images),
+        "positive_images": len(pos_image_ids),
+        "negative_images": len(images) - len(pos_image_ids),
+        "boxes": len(annotations),
+    }
 
 
-def build_session_limit_callback(
-    start_completed: int,
-    max_epochs: int,
-    session_epochs: int,
-    minutes: int,
+def get_supported_train_fields(train_config_cls: Any) -> set[str] | None:
+    """Return allowed TrainConfig field names (Pydantic v2 / dataclass / signature)."""
+    model_fields = getattr(train_config_cls, "model_fields", None)
+    if isinstance(model_fields, dict):
+        return set(model_fields.keys())
+    dataclass_fields = getattr(train_config_cls, "__dataclass_fields__", None)
+    if isinstance(dataclass_fields, dict):
+        return set(dataclass_fields.keys())
+    try:
+        sig = inspect.signature(train_config_cls)
+        if any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values()):
+            return None
+        return set(sig.parameters.keys())
+    except (TypeError, ValueError):
+        return None
+
+
+# Kwargs handled directly by RFDETR.train() even on older rfdetr versions where
+# they are forwarded to build_trainer(**trainer_kwargs) rather than TrainConfig.
+ALWAYS_KEEP_MODEL_TRAIN_KWARGS = frozenset({"devices"})
+
+
+def filter_train_kwargs(
+    raw_kwargs: dict[str, Any],
+    allowed_fields: set[str] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Keep only kwargs accepted by the installed RF-DETR TrainConfig (plus model.train kwargs).
+
+    Note: `resolution` is ALWAYS passed to `RFDETRSmall(resolution=...)` and must
+    never be passed to `TrainConfig`.
+    """
+    if allowed_fields is None:
+        return dict(raw_kwargs), []
+
+    kept: dict[str, Any] = {}
+    dropped: list[str] = []
+    for key, value in raw_kwargs.items():
+        if key in allowed_fields or key in ALWAYS_KEEP_MODEL_TRAIN_KWARGS:
+            kept[key] = value
+        else:
+            dropped.append(key)
+    return kept, sorted(dropped)
+
+
+def resolve_wandb_settings(
+    cfg_logging: dict[str, Any],
+    args: argparse.Namespace,
+    run_name: str,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve Forge/W&B logging settings safely without crashing if secret is missing."""
+    env_map = os.environ if env is None else env
+    requested = bool(cfg_logging.get("use_wandb", False)) and not bool(args.no_wandb)
+    project = args.wandb_project or cfg_logging.get("wandb_project") or "ssl-rfdetr-pneumonia"
+    entity = args.wandb_entity or cfg_logging.get("wandb_entity") or env_map.get("WANDB_ENTITY") or ""
+
+    if not requested:
+        return {
+            "enabled": False,
+            "reason": "disabled by config or --no-wandb",
+            "project": None,
+            "entity": None,
+            "run": None,
+        }
+
+    api_key = (env_map.get("WANDB_API_KEY") or "").strip()
+    if not api_key:
+        return {
+            "enabled": False,
+            "reason": "WANDB_API_KEY not found in environment (falling back to local CSV logs)",
+            "project": project,
+            "entity": entity or None,
+            "run": run_name,
+        }
+
+    return {
+        "enabled": True,
+        "reason": "enabled (Forge / Weights & Biases)",
+        "project": project,
+        "entity": entity or None,
+        "run": run_name,
+    }
+
+
+def build_train_kwargs(
+    cfg: dict[str, Any],
+    args: argparse.Namespace,
+    dataset_dir: Path,
     output_dir: Path,
-    checkpoint_interval: int,
-) -> Any:
-    """Create a Lightning callback that stops cleanly after a saved epoch."""
-    from pytorch_lightning.callbacks import Callback
+    world_size: int,
+    wandb_settings: dict[str, Any],
+    allowed_fields: set[str] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build clean kwargs for `RFDETRSmall.train(...)` from YAML + CLI overrides."""
+    train_cfg = cfg.get("training", {})
 
-    class SessionLimitCallback(Callback):
-        def on_fit_start(self, trainer: Any, pl_module: Any) -> None:
-            self.started_at = time.monotonic()
+    epochs = int(args.epochs if args.epochs is not None else train_cfg.get("epochs", 50))
+    batch_size = int(args.batch_size if args.batch_size is not None else train_cfg.get("batch_size", 4))
+    grad_accum = int(
+        args.grad_accum_steps
+        if args.grad_accum_steps is not None
+        else train_cfg.get("grad_accum_steps", 1)
+    )
+    num_workers = int(
+        args.num_workers if args.num_workers is not None else train_cfg.get("num_workers", 2)
+    )
+    seed = int(args.seed if args.seed is not None else train_cfg.get("seed", 42))
+    lr = float(args.lr if args.lr is not None else train_cfg.get("learning_rate", 1e-4))
+    lr_encoder = float(
+        args.lr_encoder if args.lr_encoder is not None else train_cfg.get("lr_encoder", 5e-5)
+    )
+    weight_decay = float(train_cfg.get("weight_decay", 1e-4))
+    lr_scheduler = str(train_cfg.get("lr_scheduler", "cosine"))
+    warmup_epochs = float(train_cfg.get("warmup_epochs", 2))
+    if epochs <= warmup_epochs:
+        # Avoid spending the entire short smoke run inside LR warmup.
+        warmup_epochs = 0.0
 
-        def on_train_epoch_end(self, trainer: Any, pl_module: Any) -> None:
-            completed = trainer.current_epoch + 1
-            epoch_limit = min(max_epochs, start_completed + session_epochs)
-            time_limit_reached = (time.monotonic() - self.started_at) >= minutes * 60
-            at_checkpoint_boundary = completed % checkpoint_interval == 0
-            if completed < max_epochs and not at_checkpoint_boundary:
-                return
-            stop_now = (
-                completed >= max_epochs
-                or completed >= epoch_limit
-                or time_limit_reached
-            )
-            last_checkpoint = output_dir / "last.ckpt"
-            if not last_checkpoint.is_file():
-                raise RuntimeError(
-                    f"Expected rolling checkpoint at {last_checkpoint}; "
-                    "checkpoint_interval must save before the session callback."
-                )
-            if trainer.is_global_zero:
-                for temporary_checkpoint in output_dir.glob("checkpoint_*.ckpt"):
-                    if temporary_checkpoint.name != "last.ckpt":
-                        temporary_checkpoint.unlink(missing_ok=True)
-                reason = "complete" if completed >= max_epochs else (
-                    "session_time_limit" if time_limit_reached else (
-                        "session_epoch_limit" if completed >= epoch_limit else "checkpoint"
-                    )
-                )
-                write_json(
-                    output_dir / "progress.json",
-                    {
-                        "completed_epochs": completed,
-                        "target_epochs": max_epochs,
-                        "stop_reason": reason,
-                    },
-                )
-                write_json(
-                    output_dir / "run_status.json",
-                    {
-                        "completed_epochs": completed,
-                        "target_epochs": max_epochs,
-                        "complete": completed >= max_epochs,
-                        "last_checkpoint": str(last_checkpoint),
-                        "stop_reason": reason,
-                    },
-                )
-                print(
-                    f"[checkpoint] Epoch {completed}/{max_epochs}; "
-                    f"rolling checkpoint: {last_checkpoint}; reason={reason}",
-                    flush=True,
-                )
-            if stop_now:
-                trainer.should_stop = True
+    eval_interval = int(
+        args.eval_interval if args.eval_interval is not None else train_cfg.get("eval_interval", 1)
+    )
+    checkpoint_interval = int(
+        args.checkpoint_interval
+        if args.checkpoint_interval is not None
+        else train_cfg.get("checkpoint_interval", 10)
+    )
 
-    return SessionLimitCallback()
+    distributed = world_size > 1
+    raw_kwargs: dict[str, Any] = {
+        "dataset_dir": str(dataset_dir),
+        "output_dir": str(output_dir),
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "grad_accum_steps": grad_accum,
+        "lr": lr,
+        "lr_encoder": lr_encoder,
+        "weight_decay": weight_decay,
+        "lr_scheduler": lr_scheduler,
+        "warmup_epochs": warmup_epochs,
+        "num_workers": num_workers,
+        "seed": seed,
+        "use_ema": bool(train_cfg.get("use_ema", True)),
+        "eval_interval": eval_interval,
+        "checkpoint_interval": checkpoint_interval,
+        "early_stopping": bool(train_cfg.get("early_stopping", False)),
+        "early_stopping_patience": int(train_cfg.get("early_stopping_patience", 10)),
+        "early_stopping_min_delta": float(train_cfg.get("early_stopping_min_delta", 0.001)),
+        "progress_bar": train_cfg.get("progress_bar", "tqdm"),
+        "tensorboard": bool(cfg.get("logging", {}).get("use_tensorboard", False)),
+        "wandb": bool(wandb_settings["enabled"]),
+        "run_test": False,
+        "compute_val_loss": bool(train_cfg.get("compute_val_loss", True)),
+        "devices": "auto" if distributed else 1,
+        "strategy": "ddp" if distributed else "auto",
+        "train_log_sync_dist": distributed,
+        "pin_memory": True,
+        "persistent_workers": num_workers > 0,
+    }
+
+    if wandb_settings["enabled"]:
+        raw_kwargs["project"] = wandb_settings["project"]
+        raw_kwargs["run"] = wandb_settings["run"]
+
+    aug_cfg = cfg.get("augmentation")
+    if aug_cfg is not None:
+        raw_kwargs["aug_config"] = aug_cfg
+
+    return filter_train_kwargs(raw_kwargs, allowed_fields)
 
 
-def main() -> int:
-    args = parse_args()
-    if min(args.epochs, args.session_epochs, args.session_minutes, args.batch_size,
-           args.grad_accum_steps, args.resolution) <= 0:
-        raise ValueError("Epochs, session limits, batch size, accumulation, and resolution must be positive")
-    if args.num_workers < 0:
-        raise ValueError("--num-workers cannot be negative")
-    checkpoint_interval = 2
-    if args.epochs % checkpoint_interval:
-        raise ValueError(
-            f"--epochs must be divisible by {checkpoint_interval} so the final epoch is resumable"
-        )
-    if args.session_epochs < checkpoint_interval:
-        raise ValueError(f"--session-epochs must be at least {checkpoint_interval}")
-    if args.session_epochs % checkpoint_interval:
-        args.session_epochs += checkpoint_interval - args.session_epochs % checkpoint_interval
-        print(
-            f"[session] Rounded session epoch cap up to {args.session_epochs} to reach a checkpoint",
-            flush=True,
-        )
+def set_reproducibility(seed: int, deterministic: bool = True) -> None:
+    """Seed RNGs consistently across processes."""
+    import numpy as np
+    import torch
 
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    if args.mode == "ssl" and (args.ssl_checkpoint is None or not args.ssl_checkpoint.is_file()):
-        raise FileNotFoundError("SSL mode requires an existing --ssl-checkpoint P16 backbone file")
-    if args.mode == "supervised" and args.supervised_checkpoint is not None and not args.supervised_checkpoint.is_file():
-        raise FileNotFoundError(f"Supervised checkpoint does not exist: {args.supervised_checkpoint}")
-    if args.mode != "ssl" and args.ssl_checkpoint is not None:
-        raise ValueError("--ssl-checkpoint is only valid with --mode ssl")
-    if args.mode != "supervised" and args.supervised_checkpoint is not None:
-        raise ValueError("--supervised-checkpoint is only valid with --mode supervised")
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    if deterministic:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        except TypeError:
+            torch.use_deterministic_algorithms(True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Simple RF-DETR Small multi-GPU DDP training")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/rfdetr_research.yaml"),
+        help="Path to YAML config file",
+    )
+    parser.add_argument("--dataset-dir", type=Path, default=None, help="Override COCO dataset directory")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Override run output directory")
+    parser.add_argument("--run-name", type=str, default=None, help="Run name (checkpoint subdir & W&B/Forge run)")
+    parser.add_argument("--epochs", type=int, default=None, help="Override number of training epochs")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override per-GPU batch size")
+    parser.add_argument("--grad-accum-steps", type=int, default=None, help="Override gradient accumulation steps")
+    parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers per rank")
+    parser.add_argument("--resolution", type=int, default=None, help="Override model input resolution (e.g. 512)")
+    parser.add_argument("--lr", type=float, default=None, help="Override decoder learning rate")
+    parser.add_argument("--lr-encoder", type=float, default=None, help="Override encoder learning rate")
+    parser.add_argument("--eval-interval", type=int, default=None, help="Run validation every N epochs")
+    parser.add_argument("--checkpoint-interval", type=int, default=None, help="Save periodic checkpoint every N epochs")
+    parser.add_argument("--seed", type=int, default=None, help="Override random seed")
+    parser.add_argument("--wandb-project", type=str, default=None, help="Override Forge/W&B project name")
+    parser.add_argument("--wandb-entity", type=str, default=None, help="Override Forge/W&B entity")
+    parser.add_argument("--no-wandb", action="store_true", help="Disable Forge/W&B logging")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = load_yaml_config(args.config)
+
+    data_cfg = cfg.get("data", {})
+    model_cfg = cfg.get("model", {})
+    train_cfg = cfg.get("training", {})
+    ckpt_cfg = cfg.get("checkpoint", {})
+    log_cfg = cfg.get("logging", {})
+
+    rank = get_rank()
+    local_rank = get_local_rank()
+    world_size = get_world_size()
+
+    # Suppress noisy harmless PyTorch DDP stream warning on T4.
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*The AccumulateGrad node's stream does not match.*",
+        category=UserWarning,
+    )
 
     import torch
-    from pytorch_lightning import seed_everything
 
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    visible_gpus = torch.cuda.device_count()
-    if not torch.cuda.is_available() or visible_gpus < world_size:
-        raise RuntimeError(
-            f"torchrun started {world_size} processes but only {visible_gpus} CUDA GPUs are visible"
-        )
-    torch.cuda.set_device(local_rank)
-    seed_everything(args.seed, workers=True)
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
-    torch.use_deterministic_algorithms(True, warn_only=True)
-
-    train_stats = inspect_coco_split(args.dataset_dir, "train")
-    valid_stats = inspect_coco_split(args.dataset_dir, "valid")
-    if not valid_stats["positive_images"] or not valid_stats["negative_images"]:
-        raise ValueError("Validation must include both positive and negative images")
-    dataset_summary: dict[str, Any] = {}
-    summary_path = args.dataset_dir / "dataset_summary.json"
-    if summary_path.is_file():
-        dataset_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        actual_fraction = float(dataset_summary.get("train_fraction", 1.0))
-        if abs(actual_fraction - args.fraction) > 1e-9:
-            raise ValueError(
-                f"Dataset was prepared at fraction {actual_fraction}, but --fraction={args.fraction}"
+    if torch.cuda.is_available():
+        visible_gpus = torch.cuda.device_count()
+        if visible_gpus < world_size:
+            raise RuntimeError(
+                f"torchrun launched {world_size} processes, but only {visible_gpus} CUDA GPU(s) are visible."
             )
-        dataset_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if "LOCAL_RANK" in os.environ:
+            torch.cuda.set_device(local_rank)
+        gpu_name = torch.cuda.get_device_name(local_rank if "LOCAL_RANK" in os.environ else 0)
+    else:
+        visible_gpus = 0
+        gpu_name = "CPU"
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint = args.output_dir / "last.ckpt"
-    if checkpoint.exists() and not (args.output_dir / "progress.json").exists():
-        raise ValueError(
-            f"Found {checkpoint} without progress.json. Restore the complete saved output "
-            "or use a new output directory; do not guess the resume epoch."
-        )
-    completed_before = read_completed_epochs(args.output_dir)
-    if completed_before >= args.epochs:
-        raise RuntimeError(
-            f"This experiment already completed {completed_before}/{args.epochs} epochs. "
-            "Use a new output directory for a new repeat."
-        )
+    seed = int(args.seed if args.seed is not None else train_cfg.get("seed", 42))
+    deterministic = bool(train_cfg.get("deterministic", True))
+    set_reproducibility(seed, deterministic=deterministic)
 
-    run_id = stable_run_id(args.output_dir, args.mode, args.fraction, args.seed)
-    run_name = f"rsna-frac{int(args.fraction * 100):03d}-{args.mode}-seed{args.seed}"
-    config = {
-        "model": "RFDETRSmall",
-        "backbone_mode": args.mode,
-        "dataset_dir": str(args.dataset_dir.resolve()),
-        "output_dir": str(args.output_dir.resolve()),
-        "train_fraction": args.fraction,
-        "epochs_total": args.epochs,
-        "batch_size_per_gpu": args.batch_size,
-        "grad_accum_steps": args.grad_accum_steps,
-        "effective_batch_size": args.batch_size * args.grad_accum_steps * world_size,
-        "resolution": args.resolution,
-        "seed": args.seed,
-        "world_size": world_size,
-        "visible_gpu_names": [torch.cuda.get_device_name(i) for i in range(visible_gpus)],
-        "ssl_checkpoint": str(args.ssl_checkpoint.resolve()) if args.ssl_checkpoint else None,
-        "supervised_checkpoint": str(args.supervised_checkpoint.resolve()) if args.supervised_checkpoint else None,
-        "supervised_model_id": "vit_small_patch16_224.augreg_in21k_ft_in1k" if args.mode == "supervised" else None,
-        "python": platform.python_version(),
-        "torch": torch.__version__,
-        "cuda_runtime": torch.version.cuda,
-        "rfdetr": package_version("rfdetr"),
-        "wandb_run_id": run_id,
-        "wandb_project": args.wandb_project if not args.no_wandb else None,
-        "train_split": train_stats,
-        "valid_split": valid_stats,
-        "split_manifest_sha256": dataset_summary.get("manifest_sha256"),
-        "train_fraction_manifest_sha256": dataset_summary.get("train_fraction_manifest_sha256"),
-        "source_labels_csv_sha256": dataset_summary.get("labels_csv_sha256"),
-        "code_sha256": research_code_sha256(),
-        "checkpoint_interval": checkpoint_interval,
-        "session_epochs": args.session_epochs,
-        "deterministic_algorithms": True,
-    }
-    config_path = args.output_dir / "run_config.json"
-    if config_path.exists():
-        old_config = json.loads(config_path.read_text(encoding="utf-8"))
-        immutable = (
-            "backbone_mode", "dataset_dir", "train_fraction", "epochs_total",
-            "batch_size_per_gpu", "grad_accum_steps", "resolution", "seed",
-            "ssl_checkpoint", "supervised_checkpoint", "supervised_model_id", "world_size",
-            "split_manifest_sha256", "train_fraction_manifest_sha256", "source_labels_csv_sha256",
-            "code_sha256",
-        )
-        changed = [key for key in immutable if old_config.get(key) != config.get(key)]
-        if changed:
-            raise ValueError(
-                "This output directory already belongs to a different run/config. "
-                f"Changed fields: {', '.join(changed)}. "
-                "For a new experiment or smoke test, use a new --output-dir. "
-                "To resume, restore the matching checkpoint and use the exact same "
-                "code, dataset, and training settings."
-            )
-    elif rank() == 0:
-        write_json(config_path, config)
+    dataset_dir = args.dataset_dir or Path(data_cfg.get("dataset_dir", "/kaggle/working/dataset_coco_new"))
+    run_name = args.run_name or log_cfg.get("wandb_run_name") or "rfdetr-baseline"
+    output_dir = args.output_dir or (Path(ckpt_cfg.get("output_dir", "/kaggle/working/checkpoints/new_train")) / run_name)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    resolution = int(args.resolution if args.resolution is not None else model_cfg.get("resolution", 512))
+    if resolution <= 0:
+        raise ValueError(f"resolution must be positive, got {resolution}")
+
+    train_stats = inspect_coco_split(dataset_dir, "train")
+    valid_stats = inspect_coco_split(dataset_dir, "valid")
+
+    wandb_settings = resolve_wandb_settings(log_cfg, args, run_name=run_name)
+    if wandb_settings["enabled"] and wandb_settings["entity"]:
+        os.environ["WANDB_ENTITY"] = str(wandb_settings["entity"])
+
+    # Import RF-DETR and inspect TrainConfig schema so incompatible keys are never sent.
+    from rfdetr import RFDETRSmall
+    from rfdetr.config import TrainConfig
+
+    allowed_fields = get_supported_train_fields(TrainConfig)
+    train_kwargs, dropped_fields = build_train_kwargs(
+        cfg=cfg,
+        args=args,
+        dataset_dir=dataset_dir,
+        output_dir=output_dir,
+        world_size=world_size,
+        wandb_settings=wandb_settings,
+        allowed_fields=allowed_fields,
+    )
 
     print(
-        f"[DDP preflight] rank={rank()}/{world_size} local_rank={local_rank} "
-        f"gpu={torch.cuda.get_device_name(local_rank)} mode={args.mode} "
-        f"fraction={args.fraction:.2f}",
+        f"[DDP preflight] rank={rank}/{world_size} local_rank={local_rank} gpu={gpu_name}",
         flush=True,
     )
-    if rank() == 0:
-        print(f"[DDP preflight] train={train_stats}", flush=True)
-        print(f"[DDP preflight] valid={valid_stats}", flush=True)
-        print(f"[DDP preflight] effective batch size={config['effective_batch_size']}", flush=True)
 
-    from rfdetr.config import RFDETRSmallConfig, TrainConfig
-    from rfdetr.training import RFDETRDataModule, RFDETRModelModule, build_trainer
-
-    model_config = RFDETRSmallConfig(num_classes=1)
-    train_config = TrainConfig(
-        dataset_dir=str(args.dataset_dir),
-        output_dir=str(args.output_dir),
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        grad_accum_steps=args.grad_accum_steps,
-        seed=args.seed,
-        resolution=args.resolution,
-        num_workers=args.num_workers,
-        checkpoint_interval=checkpoint_interval,
-        eval_interval=1,
-        early_stopping=False,
-        progress_bar="tqdm",
-        tensorboard=False,
-        wandb=False,
-        run_test=False,
-    )
-    module = RFDETRModelModule(model_config, train_config)
-
-    if not checkpoint.exists():
-        from .backbones import inject_ssl_backbone, inject_supervised_backbone
-
-        if args.mode == "ssl":
-            init_info = inject_ssl_backbone(module, args.ssl_checkpoint)
-        elif args.mode == "supervised":
-            init_info = inject_supervised_backbone(module, args.supervised_checkpoint)
-        else:
-            init_info = {"backbone_location": "RF-DETR pretrained default", "parameter_coverage": 1.0}
-        config["backbone_initialization"] = init_info
-        if rank() == 0:
-            write_json(config_path, config)
-        print(f"[backbone] {json.dumps(init_info, sort_keys=True)}", flush=True)
-    else:
-        print(f"[resume] Restoring model, optimizer, scheduler, and epoch from {checkpoint}", flush=True)
-
-    datamodule = RFDETRDataModule(model_config, train_config)
-    trainer = build_trainer(
-        train_config,
-        model_config,
-        strategy="ddp" if world_size > 1 else "auto",
-        devices=world_size,
-        accelerator="gpu",
-        log_every_n_steps=10,
-    )
-
-    if not args.no_wandb:
-        if not os.environ.get("WANDB_API_KEY"):
-            raise RuntimeError(
-                "Forge/W&B logging is enabled but WANDB_API_KEY is missing. "
-                "Add it as a Kaggle Secret or pass --no-wandb."
-            )
-        from pytorch_lightning.loggers import WandbLogger
-
-        trainer.loggers.append(
-            WandbLogger(
-                project=args.wandb_project,
-                entity=args.wandb_entity,
-                name=run_name,
-                id=run_id,
-                resume="allow",
-                group=f"fraction-{int(args.fraction * 100)}",
-                tags=[args.mode, f"fraction-{int(args.fraction * 100)}", f"seed-{args.seed}"],
-                save_dir=str(args.output_dir),
-                log_model=False,
-                config=config,
-            )
+    if is_main_process():
+        eff_bs = int(train_kwargs["batch_size"]) * int(train_kwargs["grad_accum_steps"]) * world_size
+        dataset_summary_path = dataset_dir / "dataset_summary.json"
+        dataset_summary = (
+            json.loads(dataset_summary_path.read_text(encoding="utf-8"))
+            if dataset_summary_path.is_file()
+            else {}
         )
 
-    # Keep the RF-DETR callback stack intact; append our session-boundary callback.
-    stop_callback = build_session_limit_callback(
-        completed_before,
-        args.epochs,
-        args.session_epochs,
-        args.session_minutes,
-        args.output_dir,
-        checkpoint_interval,
-    )
-    trainer.callbacks.append(stop_callback)
+        run_metadata = {
+            "mode": "baseline",
+            "model_variant": str(model_cfg.get("variant", "RFDETRSmall")),
+            "resolution": resolution,
+            "run_name": run_name,
+            "dataset_dir": str(dataset_dir.resolve()),
+            "output_dir": str(output_dir.resolve()),
+            "world_size": world_size,
+            "visible_gpus": [torch.cuda.get_device_name(i) for i in range(visible_gpus)],
+            "effective_batch_size": eff_bs,
+            "train_split": train_stats,
+            "valid_split": valid_stats,
+            "split_manifest_sha256": dataset_summary.get("manifest_sha256"),
+            "train_fraction": dataset_summary.get("train_fraction"),
+            "balanced": dataset_summary.get("balanced", False),
+            "wandb": wandb_settings,
+            "train_kwargs": train_kwargs,
+            "dropped_train_kwargs": dropped_fields,
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "rfdetr": package_version("rfdetr"),
+            "pytorch_lightning": package_version("pytorch-lightning") or package_version("lightning"),
+            "wandb_pkg": package_version("wandb"),
+            "git_commit": git_commit_hash(Path(__file__).resolve().parents[1]),
+        }
 
-    trainer.fit(module, datamodule, ckpt_path=str(checkpoint) if checkpoint.exists() else None)
-    completed_after = trainer.current_epoch + 1
-    if rank() == 0:
-        if completed_after >= args.epochs:
-            checkpoint.unlink(missing_ok=True)
-        write_json(
-            args.output_dir / "run_status.json",
-            {
-                "completed_epochs": completed_after,
-                "target_epochs": args.epochs,
-                "complete": completed_after >= args.epochs,
-                "last_checkpoint": str(checkpoint),
-            },
-        )
+        meta_path = output_dir / "run_config.json"
+        meta_path.write_text(json.dumps(run_metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        print("=" * 70, flush=True)
+        print(f"RF-DETR Simple Multi-GPU Training — {run_name}", flush=True)
+        print("=" * 70, flush=True)
+        print(f"  rfdetr version     : {run_metadata['rfdetr']}", flush=True)
+        print(f"  torch / cuda       : {run_metadata['torch']} / {run_metadata['cuda']}", flush=True)
+        print(f"  GPUs (world_size)  : {world_size} ({', '.join(run_metadata['visible_gpus']) or 'CPU'})", flush=True)
+        print(f"  Model / Resolution : RFDETRSmall / {resolution}x{resolution}", flush=True)
         print(
-            f"[run] {'Complete' if completed_after >= args.epochs else 'Paused cleanly'}: "
-            f"{completed_after}/{args.epochs} epochs; logs/checkpoints at {args.output_dir}",
+            f"  Batch / Accum / Eff: {train_kwargs['batch_size']} x {train_kwargs['grad_accum_steps']} x {world_size} = {eff_bs}",
             flush=True,
         )
+        print(f"  Epochs / Seed      : {train_kwargs['epochs']} / {seed}", flush=True)
+        print(f"  Train split        : {train_stats}", flush=True)
+        print(f"  Valid split        : {valid_stats}", flush=True)
+        print(f"  Forge / W&B        : {wandb_settings['reason']}", flush=True)
+        if wandb_settings["enabled"]:
+            print(f"    project={wandb_settings['project']}, run={wandb_settings['run']}", flush=True)
+        if dropped_fields:
+            print(f"  Skipped unsupported TrainConfig fields: {dropped_fields}", flush=True)
+        print(f"  Output dir         : {output_dir}", flush=True)
+        print("=" * 70, flush=True)
+
+    # IMPORTANT: `resolution` belongs to ModelConfig (`RFDETRSmall(resolution=...)`),
+    # NOT `TrainConfig`. Passing it here avoids Pydantic ValidationError across versions.
+    model = RFDETRSmall(resolution=resolution)
+    model.train(**train_kwargs)
+
+    if is_main_process():
+        print("=" * 70, flush=True)
+        print(f"[DONE] Training finished cleanly without deadlock!", flush=True)
+        print(f"       Artifacts saved in: {output_dir}", flush=True)
+        print("=" * 70, flush=True)
     return 0
 
 
@@ -445,5 +492,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
-        print(f"[train] ERROR: {exc}", file=sys.stderr, flush=True)
+        print(f"[new_train.train] ERROR: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from exc
