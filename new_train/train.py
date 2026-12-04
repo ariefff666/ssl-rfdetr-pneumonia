@@ -144,6 +144,7 @@ def main() -> int:
         checkpoint_interval=10,
         eval_interval=1,
         early_stopping=False,
+        progress_bar="tqdm",
         tensorboard=False,
         wandb=False,
     )

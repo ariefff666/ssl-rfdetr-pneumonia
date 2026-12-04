@@ -70,7 +70,7 @@ Untuk SSL, gunakan hanya gambar dari bagian train yang diizinkan protokol peneli
 
    Skrip memiliki path default ke dataset yang pernah dipakai proyek ini. Kalau hasil `find` menunjukkan lokasi berbeda, masukkan lokasi tersebut lewat `--labels-csv` dan `--images-dir` pada perintah `prepare_dataset.py`.
 
-5. Cek Python Notebook melihat GPU dan paket RF-DETR:
+5. Cek Python Notebook melihat GPU dan versi paket RF-DETR:
 
    ```python
    import torch
@@ -80,20 +80,21 @@ Untuk SSL, gunakan hanya gambar dari bagian train yang diizinkan protokol peneli
    ```
 
    ```bash
-   !python -c "import rfdetr; print('RF-DETR siap')"
+   !python -c "import importlib.metadata as m; print('RF-DETR:', m.version('rfdetr'))"
+   !python -c "import rfdetr.training; import faster_coco_eval; print('Dependensi training RF-DETR siap')"
    ```
 
-   Jika `import rfdetr` gagal, cek bahwa internet Notebook aktif, lalu jalankan pada cell terpisah:
+   Penting: `import rfdetr` saja belum membuktikan dependensi training tersedia. Instalasi dasar `pip install rfdetr` dapat berhasil, tetapi training membutuhkan extra `train`. Jika pemeriksaan kedua gagal, terutama dengan `No module named 'faster_coco_eval'`, lihat versi yang tercetak di perintah pertama, lalu jalankan di cell terpisah (ganti `VERSI_RFDTR` dengan nomor versi itu):
 
    ```bash
-   !pip install rfdetr
+   !python -m pip install "rfdetr[train,loggers]==VERSI_RFDTR"
    ```
 
-   Ini mengikuti [dokumentasi instalasi RF-DETR di folder proyek](../docs/rf-detr/learn/install.md). Setelah instalasi, ulangi pemeriksaan import dan `torch.cuda.device_count()`. Jangan menjalankan `pip install -U torch` atau mengganti CUDA secara sembarang karena versi PyTorch/CUDA harus cocok dengan runtime Kaggle. Simpan versi yang terpasang (`pip show rfdetr torch`) untuk dicatat; instalasi di laptop lokal tidak diperlukan.
+   Pemakaian extra training mengikuti [dokumentasi training RF-DETR](https://github.com/roboflow/rf-detr/blob/develop/docs/learn/train/index.md); perintah di atas juga menyertakan extra `loggers` sesuai pesan error dari versi paket yang sedang digunakan. Setelah instalasi, ulangi pemeriksaan kedua. Jangan jalankan `torchrun` sebelum pemeriksaan itu berhasil. Jangan menjalankan `pip install -U torch` atau mengganti CUDA secara sembarang karena versi PyTorch/CUDA harus cocok dengan runtime Kaggle. Catat versi paket (`pip show rfdetr torch`) untuk hasil yang bisa diulang. Instalasi di laptop lokal tidak diperlukan.
 
 ## Tahap 1: Smoke Test
 
-Tujuannya hanya memastikan skrip, data COCO, dua proses, dan validasi dasar bisa berjalan. Skrip tetap membuat manifest untuk seluruh gambar, tetapi mengekspor maksimal 128 gambar train dan 64 validation agar uji cepat. Gambar aslinya disymlink dari input Kaggle sehingga tidak disalin berkali-kali.
+Tujuannya hanya memastikan skrip, data COCO, dua proses, dan validasi dasar bisa berjalan. Skrip tetap membuat manifest untuk seluruh gambar, tetapi mengekspor maksimal 128 gambar train dan 64 validation agar uji cepat. Gambar aslinya disymlink dari input Kaggle sehingga tidak disalin berkali-kali. Training memakai progress bar `tqdm`; cell yang menjalankan `torchrun` tetap berstatus berjalan sampai semua epoch dan validasi selesai.
 
 Jalankan dari root repository:
 
@@ -118,7 +119,7 @@ Periksa file `/kaggle/working/rsna_coco_smoke/dataset_summary.json`. Pastikan ju
 
 ```bash
 %%bash
-torchrun --standalone --nnodes=1 --nproc_per_node=2 \
+PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
   new_train/train.py \
   --dataset-dir /kaggle/working/rsna_coco_smoke \
   --output-dir /kaggle/working/runs/ddp-smoke \
@@ -146,7 +147,7 @@ Perintah ini sengaja tidak memiliki `--max-valid-images`, jadi validation tidak 
 
 ```bash
 %%bash
-torchrun --standalone --nnodes=1 --nproc_per_node=2 \
+PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
   new_train/train.py \
   --dataset-dir /kaggle/working/rsna_coco_ddp_fullval \
   --output-dir /kaggle/working/runs/ddp-fullval-2ep \
