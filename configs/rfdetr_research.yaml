@@ -3,11 +3,14 @@
 # Pneumonia Detection on RSNA Stage 2 Dataset — Kaggle T4 x2 DDP
 #
 # Template sengaja disamakan dengan configs/finetune_rfdetr.yaml agar mudah dibaca.
-# Perbedaan utama:
-#   - Distribusi data NATURAL (TIDAK di-balance 1:1; semua gambar negatif dipertahankan)
-#   - Split train/valid/test KONSTAN 80/10/10 melalui file split_manifest tetap
-#   - Dirancang untuk multi-GPU DDP (Kaggle T4 x2) tanpa deadlock
-#   - Logging Forge / Weights & Biases melalui Kaggle Secret WANDB_API_KEY
+# Fitur utama pipeline new_train:
+#   - Distribusi data NATURAL secara default (opsi --balanced tersedia bila diperlukan)
+#   - Split train/valid/test KONSTAN 80/10/10 melalui file rsna_split_manifest.csv
+#   - Multi-GPU DDP (Kaggle T4 x2) bebas deadlock + pre-cache bobot sebelum torchrun
+#   - 3 mode backbone: baseline | ssl (CXR P16) | supervised (ImageNet ViT-S/16)
+#   - Evaluasi resmi RSNA (IoU 0.40:0.05:0.75) per-epoch + standalone RSNA & COCO
+#   - Proteksi batas sesi Kaggle 12 jam (auto-stop + resume + pembersihan disk)
+#   - Logging CoreWeave Forge / Weights & Biases via Kaggle Secret WANDB_API_KEY
 # ==============================================================================
 
 # --- Data ---
@@ -20,8 +23,10 @@ data:
   train_labels_csv: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_labels.csv"
   class_info_csv: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_detailed_class_info.csv"
   image_dir: "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_images_png"
-  # Fraksi data train bertingkat (0.25, 0.5, 0.75, 1.0) — natural distribution (tanpa balancing)
+  # Fraksi data train bertingkat (0.25, 0.5, 0.75, 1.0) — natural distribution secara default
   data_fraction: 1.0
+  # Default false = distribusi natural RSNA (~22.5% pos, ~77.5% neg). Aktifkan lewat flag --balanced saja.
+  balanced: false
 
 # --- Model ---
 model:
@@ -36,7 +41,7 @@ training:
   deterministic: true
   epochs: 50
   # Kaggle T4 x2 (2 GPU): 8 x 1 x 2 GPU = 16 effective batch size.
-  # Menjaga grad_accum_steps=1 juga menghindari bug DDP static_graph pada sebagian versi rfdetr.
+  # Menjaga grad_accum_steps=1 mempertahankan DDP static_graph=True yang stabil & cepat.
   # Jika terjadi CUDA OOM, ubah ke batch_size: 4 dan grad_accum_steps: 2.
   batch_size: 8
   grad_accum_steps: 1
@@ -48,26 +53,50 @@ training:
   warmup_epochs: 2
   use_ema: true
   eval_interval: 1                # Validasi COCO setiap N epoch
-  checkpoint_interval: 10         # Simpan checkpoint periodik setiap N epoch
+  # Set tinggi (50) agar hanya last.ckpt + checkpoint_best_total.pth yang disimpan -> aman dari batas 19.5 GiB Kaggle
+  checkpoint_interval: 50
   compute_val_loss: true          # Catat val/loss ke metrics.csv & Forge/W&B
-  progress_bar: "tqdm"            # Progress bar agar terlihat di output Kaggle
+  progress_bar: "tqdm"            # Progress bar agar terlihat jelas di output Kaggle
 
   # Early stopping (dimatikan sesuai protokol proposal agar perbandingan epoch setara)
   early_stopping: false
   early_stopping_patience: 10
   early_stopping_min_delta: 0.001
 
-# --- SSL Backbone (disiapkan untuk tahap eksperimen SSL berikutnya) ---
+# --- SSL Backbone (Mode: ssl) ---
 ssl:
   pretrained_backbone: "/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_100.pth"
   ablation_backbone_50ep: "/kaggle/input/datasets/arief666/rfdetr-final-backbonep16/backbone_epoch_50 (p16).pth"
 
-# --- Checkpointing ---
+# --- Supervised Backbone (Mode: supervised) ---
+supervised:
+  timm_model: "vit_small_patch16_224.augreg_in21k_ft_in1k"
+  checkpoint_path: null           # Opsional: path file lokal jika menjalankan Kaggle tanpa internet
+
+# --- Evaluation (Official RSNA IoU 0.40:0.05:0.75 + COCO) ---
+evaluation:
+  # Tampilkan tabel metrik RSNA resmi tepat di bawah tabel Val (ema) setiap epoch.
+  # Bisa dimatikan kapan saja lewat flag --no-rsna-eval.
+  rsna_eval_per_epoch: true
+  rsna_eval_interval: 1
+  box_resize_factor: 1.0          # 1.0 = tanpa resize; 0.875 = opsi eksperimen box resizing RSNA
+  conf_thresholds: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80]
+
+# --- Kaggle 12-Hour Session Management ---
+session:
+  # Berhenti bersih sebelum 12 jam (default 600 menit = 10 jam) agar last.ckpt & output pasti tersimpan.
+  # Sisa epoch bisa dilanjutkan di Save Version berikutnya memakai flag --resume.
+  max_session_minutes: 600
+  max_session_epochs: null        # Opsional: batas jumlah epoch per sesi (mis. 30 untuk sesi 1 fraksi 100%)
+
+# --- Output Directories ---
 checkpoint:
   output_dir: "/kaggle/working/checkpoints/new_train"
+  eval_dir: "/kaggle/working/eval_new"
+  viz_dir: "/kaggle/working/visualizations_new"
 
 # --- Logging (CoreWeave Forge / Weights & Biases) ---
-# Catatan: Forge masih menggunakan Python SDK `wandb` dan Kaggle Secret `WANDB_API_KEY`.
+# Catatan: Forge tetap menggunakan Python SDK `wandb` dan Kaggle Secret `WANDB_API_KEY`.
 logging:
   use_wandb: true
   wandb_project: "ssl-rfdetr-pneumonia"
@@ -76,5 +105,5 @@ logging:
   use_tensorboard: false
 
 # --- Augmentation ---
-# null = pakai augmentasi bawaan RF-DETR (sesuai Proposal 3.3.3 C untuk tahap baseline/uji DDP).
+# null = pakai augmentasi bawaan RF-DETR (sesuai Proposal 3.3.3 C).
 augmentation: null

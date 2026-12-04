@@ -281,27 +281,42 @@ def load_manifest(
 def select_nested_train_fraction(
     manifest: dict[str, dict[str, Any]],
     fraction: float,
+    balanced: bool = False,
 ) -> list[str]:
-    """Select a nested, natural-ratio stratified fraction of the train split."""
+    """Select a nested stratified fraction of the train split.
+
+    By default (``balanced=False``), preserves the natural RSNA positive/negative ratio.
+    When ``balanced=True`` (explicit opt-in only), takes the nested positive subset and
+    matches it 1:1 with the lowest-ranked negative train images (valid/test remain natural).
+    """
     if not (0.0 < fraction <= 1.0):
         raise ValueError(f"fraction must be in (0, 1], got {fraction}")
 
     train_entries = [entry for entry in manifest.values() if entry["split"] == "train"]
-    if fraction >= 1.0 - 1e-12:
+    if not balanced and fraction >= 1.0 - 1e-12:
         return sorted(entry["patientId"] for entry in train_entries)
 
     counts_by_target: dict[int, int] = defaultdict(int)
     for entry in train_entries:
         counts_by_target[entry["target"]] += 1
 
-    cutoffs = {
-        target: max(1, math.floor(count * fraction))
-        for target, count in counts_by_target.items()
-    }
+    pos_total = counts_by_target.get(1, 0)
+    neg_total = counts_by_target.get(0, 0)
+
+    if balanced:
+        pos_keep = pos_total if fraction >= 1.0 - 1e-12 else max(1, math.floor(pos_total * fraction))
+        neg_keep = min(neg_total, pos_keep)
+        cutoffs = {1: pos_keep, 0: neg_keep}
+    else:
+        cutoffs = {
+            target: max(1, math.floor(count * fraction))
+            for target, count in counts_by_target.items()
+        }
+
     selected = [
         entry["patientId"]
         for entry in train_entries
-        if 1 <= entry["train_rank"] <= cutoffs[entry["target"]]
+        if 1 <= entry["train_rank"] <= cutoffs.get(entry["target"], 0)
     ]
     return sorted(selected)
 
@@ -486,6 +501,7 @@ def prepare_coco_dataset(
     max_test_images: int | None = None,
     copy_images: bool = False,
     verify_all_sizes: bool = False,
+    balanced: bool = False,
 ) -> dict[str, Any]:
     """End-to-end dataset preparation returning dataset_summary dict."""
     records = read_rsna_labels(labels_csv)
@@ -511,7 +527,7 @@ def prepare_coco_dataset(
 
     for split_name in splits:
         if split_name == "train":
-            ids = select_nested_train_fraction(manifest, fraction)
+            ids = select_nested_train_fraction(manifest, fraction, balanced=balanced)
         else:
             ids = sorted(
                 entry["patientId"]
@@ -541,8 +557,12 @@ def prepare_coco_dataset(
         )
 
     summary = {
-        "balanced": False,
-        "split_strategy": "stratified_natural_80_10_10",
+        "balanced": bool(balanced),
+        "split_strategy": (
+            "stratified_balanced_train_1to1_natural_eval_80_10_10"
+            if balanced
+            else "stratified_natural_80_10_10"
+        ),
         "split_seed": int(next(iter(manifest.values()))["split_seed"]),
         "train_fraction": float(fraction),
         "manifest_path": str(manifest_path),
@@ -581,6 +601,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-test-images", type=int, default=None, help="Optional cap for smoke testing")
     parser.add_argument("--copy-images", action="store_true", help="Copy images instead of symlinking")
     parser.add_argument("--verify-all-sizes", action="store_true", help="Read PNG header of every image")
+    parser.add_argument(
+        "--balanced",
+        action="store_true",
+        help="Optional opt-in: balance TRAIN split 1:1 pos:neg (valid/test stay natural; default is natural)",
+    )
     return parser.parse_args(argv)
 
 
@@ -616,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         max_test_images=args.max_test_images,
         copy_images=args.copy_images,
         verify_all_sizes=args.verify_all_sizes,
+        balanced=bool(args.balanced),
     )
     return 0
 

@@ -166,6 +166,42 @@ class PrepareDatasetTests(unittest.TestCase):
             self.assertEqual(len(s50), 40)  # 8 pos + 32 neg
             self.assertTrue(s25.issubset(s50))
 
+    def test_optional_balanced_train_keeps_valid_and_test_natural(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, images_dir = _create_synthetic_rsna(root / "raw", n_pos=20, n_neg=80)
+            manifest_path = root / "rsna_split_manifest.csv"
+
+            summary_nat = prepare_coco_dataset(
+                labels_csv=csv_path,
+                images_dir=images_dir,
+                output_dir=root / "coco_nat",
+                manifest_path=manifest_path,
+                fraction=1.0,
+                seed=42,
+                copy_images=True,
+                balanced=False,
+            )
+            summary_bal = prepare_coco_dataset(
+                labels_csv=csv_path,
+                images_dir=images_dir,
+                output_dir=root / "coco_bal",
+                manifest_path=manifest_path,
+                fraction=1.0,
+                seed=42,
+                copy_images=True,
+                balanced=True,
+            )
+
+            self.assertFalse(summary_nat["balanced"])
+            self.assertTrue(summary_bal["balanced"])
+            # Balanced train is 1:1 (16 pos + 16 neg)
+            self.assertEqual(summary_bal["splits"]["train"]["positive_images"], 16)
+            self.assertEqual(summary_bal["splits"]["train"]["negative_images"], 16)
+            # Valid & test stay strictly natural and identical to the natural dataset
+            self.assertEqual(summary_bal["splits"]["valid"], summary_nat["splits"]["valid"])
+            self.assertEqual(summary_bal["splits"]["test"], summary_nat["splits"]["test"])
+
 
 if __name__ == "__main__":
     unittest.main()

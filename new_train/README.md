@@ -1,111 +1,107 @@
-# Pipeline `new_train` — Tahap 1: Uji Multi-GPU DDP & Split Konstan (RF-DETR Small)
+# `new_train` — Pipeline Penelitian RF-DETR Small (Kaggle T4 x2 DDP)
 
-Folder `new_train/` ini adalah rombakan bersih dari awal (sejajar dengan `src/` lama).
-Pipeline lama (`src/`, `scripts/run_kaggle.sh`, `configs/finetune_rfdetr.yaml`, `configs/ssl_pretrain.yaml`) **tidak disentuh sama sekali**.
+Pipeline training, evaluasi resmi RSNA, uji statistik, dan visualisasi untuk deteksi pneumonia (*Lung Opacity*) pada dataset **RSNA Pneumonia Detection Challenge 2018 (Stage 2 PNG)** menggunakan **Roboflow RF-DETR Small**.
 
-## Apa yang Sudah Disiapkan di Tahap 1
+## Struktur File
+- `new_train/prepare_dataset.py` — Split 80/10/10 konstan via `rsna_split_manifest.csv` (default: distribusi **natural** tanpa balancing; opsi `--balanced` tersedia).
+- `new_train/backbones.py` — Injeksi backbone untuk 3 mode eksperimen (`baseline`, `ssl` CXR P16, `supervised` ImageNet ViT-S/16 dengan QKV split + bicubic pos-embed).
+- `new_train/rsna_metrics.py` — Metrik resmi RSNA Pneumonia Challenge (`IoU 0.40:0.05:0.75`, empty GT + prediksi = `0.0` masuk rata-rata, empty GT + 0 prediksi dikecualikan) + `RSNAEvalCallback` DDP-safe yang tampil setiap epoch tepat di bawah tabel `Val (ema) — Overall Metrics`.
+- `new_train/train.py` — Trainer multi-GPU DDP + proteksi sesi 12 jam Kaggle (`SessionGuardCallback`) + auto-cleanup disk + resume mulus (CSV & Forge/W&B run ID tetap menyambung).
+- `new_train/evaluate.py` — Evaluasi standalone RSNA resmi + COCO (`mAP@50:95`, `mAP@50`, `mAP@75`, `mAR@100`, `mAR@500`) + per-image predictions. Threshold dikalibrasi **hanya di `valid`**, lalu dibekukan untuk `test`.
+- `new_train/visualize.py` — Kurva training, bar chart perbandingan + delta vs baseline, kurva RSNA per-IoU (`0.40 -> 0.75`), error profile, deteksi TP/FP/FN + side-by-side, uji statistik (Wilcoxon, McNemar, Bootstrap 95% CI), tabel `.csv`/`.md`, dan kurva cross-fraction (`25% -> 100%`).
+- `configs/rfdetr_research.yaml` — Konfigurasi utama penelitian.
+- `scripts/run_new_train.sh` — Launcher fleksibel untuk Kaggle Notebook.
 
-1. **Split Konstan & Distribusi Natural (`new_train/prepare_dataset.py`)**
-   - Membagi RSNA Stage 2 secara stratified **80% train / 10% valid / 10% test** tanpa balanced sampling 1:1 (proporsi positif vs negatif dibiarkan natural, dan citra negatif tetap masuk ke COCO JSON tanpa box).
-   - Urutan `patientId` di-sort sebelum shuffle dengan `seed=42` dan disimpan ke `/kaggle/working/rsna_split_manifest.csv`, sehingga hasil split **selalu 100% sama** di setiap run Kaggle.
-   - Mendukung fraksi train bertingkat (`0.25 ⊂ 0.50 ⊂ 0.75 ⊂ 1.0`) dengan `valid` dan `test` yang selalu identik.
-   - Cepat di Kaggle: memakai symlink (tidak menyalin 16 GB PNG) dan hanya membaca dimensi header PNG sampel (bukan membuka 26.684 file satu per satu).
-
-2. **Training Sederhana Multi-GPU DDP (`new_train/train.py`)**
-   - Menggunakan API resmi RF-DETR (`RFDETRSmall(resolution=512)` + `model.train(...)`), jadi **tidak akan error** `Unknown parameter(s): 'resolution'` di `TrainConfig`.
-   - Otomatis mengecek field yang didukung oleh versi `rfdetr` yang terpasang di Kaggle, sambil tetap memastikan `devices="auto"` selalu aktif saat diluncurkan oleh `torchrun`.
-   - Terintegrasi dengan **CoreWeave Forge / Weights & Biases** (tetap memakai SDK `wandb` dan Kaggle Secret `WANDB_API_KEY`). Jika secret belum dipasang, training otomatis fallback ke CSV lokal tanpa crash.
-
-3. **Config & Launcher Familiar**
-   - Config: `configs/rfdetr_research.yaml` (struktur disamakan dengan `configs/finetune_rfdetr.yaml`).
-   - Launcher: `scripts/run_new_train.sh` (cukup **2 cell** di Kaggle Notebook!).
+> **Catatan:** Folder lama `src/`, `scripts/run_kaggle.sh`, `configs/finetune_rfdetr.yaml`, dan `configs/ssl_pretrain.yaml` tidak diubah sama sekali.
 
 ---
 
-## Cara Menjalankan di Kaggle Notebook (T4 x2)
+## Cara Pakai di Kaggle Notebook (2 Cell)
 
-Pastikan di Kaggle Notebook Anda:
-- Accelerator: **GPU T4 x2**
-- Internet: **ON** (untuk install `rfdetr[train,loggers]` & download bobot awal RF-DETR Small)
-- Input terpasang:
-  1. `RSNA Pneumonia Detection Challenge` (`stevezeyuzhang/rsna-pneumonia-detection-challenge`)
-  2. `rfdetr-final-backbone(p16)` (dipakai di tahap SSL berikutnya)
-- Opsional untuk logging Forge/W&B: tambahkan Kaggle Secret bernama `WANDB_API_KEY` (menu *Add-ons → Secrets*).
-
-### Cell 1 — Clone Repo & Muat Secret Forge/W&B
-
+### Cell 1 — Clone Repo & Set Forge / W&B Secret
 ```python
 import os
-import subprocess
+from kaggle_secrets import UserSecretsClient
 
-REPO_DIR = "/kaggle/working/ssl-rfdetr-pneumonia"
-if not os.path.exists(REPO_DIR):
-    subprocess.run(
-        ["git", "clone", "https://github.com/ariefff666/ssl-rfdetr-pneumonia.git", REPO_DIR],
-        check=True,
-    )
-else:
-    subprocess.run(["git", "-C", REPO_DIR, "pull"], check=True)
-
-# Aktifkan logging CoreWeave Forge / W&B jika secret tersedia
 try:
-    from kaggle_secrets import UserSecretsClient
     os.environ["WANDB_API_KEY"] = UserSecretsClient().get_secret("WANDB_API_KEY")
-    print("Forge / W&B API key loaded.")
-except Exception:
-    print("WANDB_API_KEY tidak ditemukan — akan jalan dengan CSV log lokal saja.")
+    print("Forge / W&B secret loaded.")
+except Exception as e:
+    print("WANDB_API_KEY belum diset (akan pakai CSVLogger lokal):", e)
+
+!rm -rf /kaggle/working/ssl-rfdetr-pneumonia
+!git clone https://github.com/<USERNAME>/<REPO_NAME>.git /kaggle/working/ssl-rfdetr-pneumonia
 ```
 
-### Cell 2 — Uji Multi-GPU DDP (Bertahap)
+### Cell 2 — Jalankan Eksperimen
 
-#### Uji A: Smoke Test Cepat (~1 menit, 128 train / 64 valid, 2 epoch, 2 GPU)
-Untuk cek instalasi, 2 GPU T4 aktif di NCCL, progress bar, dan logging Forge/W&B:
-
+**1) Smoke test cepat (verifikasi DDP + callback RSNA per-epoch + evaluasi + visualisasi):**
 ```bash
-%%bash
-cd /kaggle/working/ssl-rfdetr-pneumonia
-bash scripts/run_new_train.sh --smoke
+%cd /kaggle/working/ssl-rfdetr-pneumonia
+!bash scripts/run_new_train.sh --smoke
 ```
 
-#### Uji B: Uji Deadlock Validasi Penuh (~3 menit, 128 train / SEMUA 2.668 valid termasuk 2.067 negatif, 2 epoch, 2 GPU)
-Ini **uji terpenting** untuk memastikan validasi penuh (yang dulu sering menyebabkan deadlock di DDP karena banyak gambar negatif) sekarang benar-benar lolos:
-
+**2) Training per mode (disarankan untuk Save Version Kaggle 12 jam):**
 ```bash
-%%bash
-cd /kaggle/working/ssl-rfdetr-pneumonia
-bash scripts/run_new_train.sh --smoke-fullval
+%cd /kaggle/working/ssl-rfdetr-pneumonia
+
+# Fraksi 25% — masing-masing mode (bisa juga --mode all untuk 25% jika <= 12 jam)
+!bash scripts/run_new_train.sh 0.25 --mode baseline
+!bash scripts/run_new_train.sh 0.25 --mode ssl
+!bash scripts/run_new_train.sh 0.25 --mode supervised
+
+# Evaluasi + visualisasi gabungan setelah 3 mode selesai (jika beda sesi/akun, gunakan --restore-from)
+!bash scripts/run_new_train.sh 0.25 --eval-only --eval-all-modes --run-test \
+    --restore-from /kaggle/input/<output-baseline> \
+    --restore-from /kaggle/input/<output-ssl> \
+    --restore-from /kaggle/input/<output-supervised>
+!bash scripts/run_new_train.sh 0.25 --viz-only --run-test
 ```
 
-#### Uji C: Training Baseline Nyata (jika Uji A & B lolos tanpa deadlock)
-Contoh menjalankan baseline pada fraksi **25%** (atau ganti `0.25` menjadi `0.5`, `0.75`, `1.0`):
-
+**3) Fraksi 100% (melebihi 12 jam — otomatis bagi 2 Save Version dengan `--resume`):**
 ```bash
-%%bash
-cd /kaggle/working/ssl-rfdetr-pneumonia
-bash scripts/run_new_train.sh 0.25
-```
+# Sesi 1 (berhenti aman di 10 jam / 600 menit, atau atur --max-session-epochs 30)
+!bash scripts/run_new_train.sh 1.0 --mode ssl --max-session-minutes 600
 
-Flag opsional yang sering dipakai langsung di notebook tanpa edit YAML:
-- `--epochs 5` — ganti jumlah epoch
-- `--batch-size 4 --grad-accum-steps 2` — jika ingin mengecilkan batch per GPU
-- `--seed 42` — ganti seed
-- `--no-wandb` — matikan logging Forge/W&B sementara
-- `--single-gpu` — paksa 1 GPU untuk pembanding kecepatan
+# Sesi 2 (tambahkan output Sesi 1 di menu "+ Add Input" Kaggle)
+!bash scripts/run_new_train.sh 1.0 --mode ssl \
+    --restore-from /kaggle/input/<nama-output-sesi-1> \
+    --resume --run-test
+```
 
 ---
 
-## Output yang Dihasilkan
+## Ringkasan Flag Penting (`scripts/run_new_train.sh`)
 
-- Split manifest tetap: `/kaggle/working/rsna_split_manifest.csv` *(simpan/bawa file ini ke sesi berikutnya agar split tetap 100% sama)*
-- Dataset COCO (symlink): `/kaggle/working/dataset_coco_new_*`
-- Checkpoint & `run_config.json` & `metrics.csv`: `/kaggle/working/checkpoints/new_train/<run_name>/`
-- Log terminal lengkap: `/kaggle/working/logs/<run_name>.log`
+| Flag | Fungsi |
+|---|---|
+| `0.25` / `0.5` / `0.75` / `1.0` | Fraksi data train bertingkat (posisi pertama). |
+| `--mode baseline\|ssl\|supervised\|all\|none` | Pilih mode backbone (alias: `--baseline-only`, `--ssl-only`, `--supervised-only`, `--all-modes`). |
+| `--rsna-eval` / `--no-rsna-eval` | Nyalakan/matikan evaluasi RSNA resmi per-epoch di bawah tabel `Val (ema)`. |
+| `--rsna-eval-interval N` | Hitung metrik RSNA setiap N epoch (default: 1). |
+| `--eval-only` / `--eval-all-modes` / `--skip-eval` | Jalankan evaluasi standalone saja (atau lewati evaluasi). |
+| `--run-test` | Evaluasi split `test` menggunakan threshold yang **dibekukan dari `valid`**. |
+| `--viz-only` / `--skip-viz` / `--skip-qualitative` | Jalankan visualisasi & uji statistik saja (tanpa training ulang). |
+| `--resume` / `--resume-ckpt PATH` | Lanjutkan training dari `last.ckpt` (CSV & W&B run ID tetap menyambung). |
+| `--max-session-minutes N` / `--max-session-epochs N` | Batas aman per sesi Kaggle (default 600 menit = 10 jam). |
+| `--restore-from PATH` | Impor manifest, checkpoint, dan eval JSON dari Kaggle Output sebelumnya (bisa diulang beberapa kali). |
+| `--balanced` | Opsional: balance data train 1:1 (default tetap **natural**; disimpan di folder terpisah `_bal`). |
+| `--ssl-backbone PATH` | Override path bobot SSL (mis. uji ablasi `backbone_epoch_50 (p16).pth`). |
+| `--no-wandb` | Matikan Forge / W&B dan gunakan CSVLogger lokal saja. |
 
 ---
 
-## Tes Lokal
+## Rekomendasi Penamaan Kaggle Save Version (Multi-Akun)
 
-```bash
-python -m unittest discover -s new_train/tests -v
-python -m compileall -q new_train
+Format terstruktur agar mudah dikenali saat melampirkan Output lintas akun Kaggle:
+```text
+rfdetr_f<FRAC>_<DIST>_<MODE>_s<SEED>_<PART>
 ```
+Contoh konkret:
+- `rfdetr_f25_nat_base_s42_p1` — Fraksi 25%, natural, baseline, seed 42, selesai dalam 1 part
+- `rfdetr_f25_nat_ssl100_s42_p1` — Fraksi 25%, natural, SSL epoch 100, seed 42
+- `rfdetr_f25_nat_sup_s42_p1` — Fraksi 25%, natural, supervised ViT-S/16, seed 42
+- `rfdetr_f25_nat_compare_s42` — Sesi gabungan evaluasi `test` + visualisasi + uji statistik fraksi 25%
+- `rfdetr_f100_nat_ssl100_s42_p1of2` — Fraksi 100% SSL sesi 1 (mis. epoch 1–32)
+- `rfdetr_f100_nat_ssl100_s42_p2of2` — Fraksi 100% SSL sesi 2 (resume epoch 33–50 + eval)
+- `rfdetr_f25_bal_ssl100_s42_p1` — Jika menjalankan eksperimen pembanding `--balanced`

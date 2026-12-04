@@ -1,0 +1,147 @@
+"""Unit tests for official RSNA metrics, backbone key mapping, and comparison/stat helpers."""
+
+from __future__ import annotations
+
+import unittest
+
+from new_train.backbones import normalize_rfdetr_backbone_key
+from new_train.rsna_metrics import (
+    compute_iou,
+    evaluate_rsna_at_threshold,
+    score_image_rsna,
+    sweep_rsna_thresholds,
+)
+from new_train.visualize import (
+    compute_bootstrap_ci,
+    compute_mcnemar,
+    format_comparison_markdown,
+)
+
+
+class RSNAMetricsTests(unittest.TestCase):
+    def test_iou_exact_and_disjoint(self) -> None:
+        self.assertAlmostEqual(compute_iou([0, 0, 10, 10], [0, 0, 10, 10]), 1.0)
+        self.assertAlmostEqual(compute_iou([0, 0, 10, 10], [20, 20, 30, 30]), 0.0)
+        # Overlap 5x10=50, union = 100+100-50 = 150 -> 1/3
+        self.assertAlmostEqual(compute_iou([0, 0, 10, 10], [5, 0, 15, 10]), 1.0 / 3.0)
+
+    def test_official_rsna_empty_gt_rules(self) -> None:
+        # Empty GT + 0 predictions -> excluded from official mean (None), tn1_score = 1.0
+        tn = score_image_rsna(pred_boxes=[], gt_boxes=[])
+        self.assertIsNone(tn["official_score"])
+        self.assertEqual(tn["tn1_score"], 1.0)
+        self.assertTrue(tn["detected_correctly"])
+
+        # Empty GT + >= 1 prediction -> 0.0 and INCLUDED in official mean!
+        fp = score_image_rsna(pred_boxes=[[10, 10, 50, 50, 0.9]], gt_boxes=[])
+        self.assertEqual(fp["official_score"], 0.0)
+        self.assertEqual(fp["tn1_score"], 0.0)
+        self.assertFalse(fp["detected_correctly"])
+
+    def test_predicting_nothing_scores_zero_not_inflated(self) -> None:
+        # 1 positive image + 4 negative images, 0 predictions everywhere
+        image_ids = [1, 2, 3, 4, 5]
+        gt = {1: [[100, 100, 200, 200]], 2: [], 3: [], 4: [], 5: []}
+        preds = {i: [] for i in image_ids}
+
+        res = evaluate_rsna_at_threshold(image_ids, gt, preds, conf_threshold=0.5)["summary"]
+        # Official RSNA: only image 1 is scored (0.0) -> 0.0 (not 0.80!)
+        self.assertAlmostEqual(res["rsna_score_official"], 0.0)
+        self.assertEqual(res["num_scored_images_official"], 1)
+        # Legacy TN=1 metric would have scored 4/5 = 0.80
+        self.assertAlmostEqual(res["rsna_score_all_tn1"], 0.80)
+
+    def test_confidence_order_and_multi_iou_averaging(self) -> None:
+        # GT box [0,0,100,100], pred box [0,0,100,60] -> IoU = 6000/10000 = 0.60
+        # Hits thresholds strictly below 0.60: 0.40, 0.45, 0.50, 0.55 -> 4/8 = 0.50
+        res = score_image_rsna(
+            pred_boxes=[[0, 0, 100, 60, 0.9]],
+            gt_boxes=[[0, 0, 100, 100]],
+        )
+        self.assertAlmostEqual(res["official_score"], 4.0 / 8.0)
+
+        # Two predictions competing for 1 GT: high-conf bad box vs lower-conf exact box
+        # High-conf box has IoU 0.50 (hits 0.40, 0.45 -> matches GT and leaves low-conf exact box as FP)
+        # At thresholds 0.50..0.75, high-conf box is FP and low-conf exact box matches GT -> TP=1, FP=1, FN=0 -> 0.5
+        res_order = score_image_rsna(
+            pred_boxes=[
+                [0, 0, 100, 50, 0.95],   # IoU 0.50
+                [0, 0, 100, 100, 0.60],  # IoU 1.00
+            ],
+            gt_boxes=[[0, 0, 100, 100]],
+        )
+        # At every threshold, 1 TP + 1 FP + 0 FN => 1/2 = 0.50
+        self.assertAlmostEqual(res_order["official_score"], 0.50)
+
+    def test_threshold_sweep_filters_negative_fp(self) -> None:
+        image_ids = [1, 2, 3]
+        gt = {1: [[10, 10, 110, 110]], 2: [], 3: []}
+        preds = {
+            1: [[10, 10, 110, 110, 0.85]],
+            2: [[10, 10, 50, 50, 0.20]],  # Low-confidence FP on negative image
+            3: [],
+        }
+        sweep = sweep_rsna_thresholds(image_ids, gt, preds, conf_thresholds=[0.10, 0.50, 0.90])
+        # At conf=0.10: img1=1.0, img2=0.0 (FP included) -> 0.50
+        # At conf=0.50: img1=1.0, img2 excluded (TN) -> 1.00
+        # At conf=0.90: img1=0.0 -> 0.00
+        self.assertAlmostEqual(sweep["best_official"]["conf_threshold"], 0.50)
+        self.assertAlmostEqual(sweep["best_official"]["rsna_score_official"], 1.0)
+        self.assertAlmostEqual(sweep["best_official"]["neg_fp_rate"], 0.0)
+
+
+class BackboneAndVisualizeTests(unittest.TestCase):
+    def test_backbone_key_normalization(self) -> None:
+        self.assertEqual(
+            normalize_rfdetr_backbone_key("0.encoder.encoder.embeddings.patch_embeddings.projection.weight"),
+            "patch_embed.proj.weight",
+        )
+        self.assertEqual(
+            normalize_rfdetr_backbone_key("0.encoder.encoder.embeddings.position_embeddings"),
+            "pos_embed",
+        )
+        self.assertEqual(
+            normalize_rfdetr_backbone_key("0.encoder.encoder.encoder.layer.3.attention.attention.query.weight"),
+            "blocks.3.attn.q.weight",
+        )
+        self.assertEqual(
+            normalize_rfdetr_backbone_key("0.encoder.encoder.encoder.layer.3.layernorm_before.weight"),
+            "blocks.3.norm1.weight",
+        )
+        self.assertEqual(
+            normalize_rfdetr_backbone_key("0.encoder.encoder.encoder.layer.3.layer_scale1.lambda1"),
+            "blocks.3.ls1.gamma",
+        )
+
+    def test_markdown_comparison_handles_partial_modes_without_zero_fill(self) -> None:
+        modes = [
+            {
+                "key": "baseline",
+                "short": "Baseline",
+                "metrics": {"rsna_score_official": 0.25, "coco_map_50_95": 0.18},
+            },
+            {
+                "key": "ssl",
+                "short": "SSL (CXR)",
+                "metrics": {"rsna_score_official": 0.30, "coco_map_50_95": 0.22},
+            },
+        ]
+        md = format_comparison_markdown(modes, fraction=25, split="valid")
+        self.assertIn("Baseline", md)
+        self.assertIn("SSL (CXR)", md)
+        self.assertNotIn("Supervised", md)
+        self.assertIn("+0.0500", md)
+        self.assertIn("N/A", md)
+
+    def test_bootstrap_and_mcnemar(self) -> None:
+        boot = compute_bootstrap_ci([0.8] * 30, [0.4] * 30, n_bootstrap=200, seed=42)
+        self.assertAlmostEqual(boot["observed_diff"], 0.4)
+        self.assertTrue(boot["significant"])
+
+        mc = compute_mcnemar([True] * 25 + [False] * 5, [True] * 10 + [False] * 20)
+        self.assertTrue(mc["significant_005"])
+        self.assertEqual(mc["contingency"]["a_right_b_wrong"], 15)
+
+
+if __name__ == "__main__":
+    unittest.main()

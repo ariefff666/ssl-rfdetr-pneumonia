@@ -9,6 +9,7 @@ from new_train.train import (
     build_train_kwargs,
     filter_train_kwargs,
     parse_args,
+    resolve_resume_checkpoint,
     resolve_wandb_settings,
 )
 
@@ -114,6 +115,29 @@ class TrainConfigTests(unittest.TestCase):
         )
         self.assertEqual(kwargs["lr_scheduler"], "step")
         self.assertEqual(kwargs["batch_size"], 2)
+
+    def test_mode_rsna_toggle_and_resume_resolution(self) -> None:
+        import tempfile
+
+        args_ssl = parse_args(["--mode", "ssl", "--no-rsna-eval", "--max-session-minutes", "540"])
+        self.assertEqual(args_ssl.mode, "ssl")
+        self.assertFalse(args_ssl.rsna_eval)
+        self.assertEqual(args_ssl.max_session_minutes, 540.0)
+
+        args_sup = parse_args(["--mode", "supervised", "--rsna-eval", "--rsna-eval-interval", "2"])
+        self.assertEqual(args_sup.mode, "supervised")
+        self.assertTrue(args_sup.rsna_eval)
+        self.assertEqual(args_sup.rsna_eval_interval, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            self.assertIsNone(resolve_resume_checkpoint("auto", out_dir))
+            ckpt = out_dir / "last.ckpt"
+            ckpt.write_bytes(b"fake")
+            self.assertEqual(resolve_resume_checkpoint("auto", out_dir), ckpt)
+            self.assertEqual(resolve_resume_checkpoint(str(ckpt), out_dir), ckpt)
+            with self.assertRaises(FileNotFoundError):
+                resolve_resume_checkpoint(str(out_dir / "missing.ckpt"), out_dir)
 
 
 if __name__ == "__main__":
