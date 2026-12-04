@@ -87,6 +87,9 @@ class PrepareDatasetTest(unittest.TestCase):
         self.assertLess(len(annotated_image_ids), len(image_ids))
         self.assertTrue((first_output / "valid" / valid_coco["images"][0]["file_name"]).is_file())
 
+        # A stopped preparation can be rerun in-place when the copied images match.
+        self.run_prepare(first_output, manifest_path)
+
         second_output = self.root / "export_second"
         self.run_prepare(second_output, manifest_path)
         second_summary = json.loads((second_output / "dataset_summary.json").read_text())
@@ -122,6 +125,16 @@ class PrepareDatasetTest(unittest.TestCase):
         self.assertEqual(len(subsets[1.0]), 100)
         repeated, _ = prepare_dataset.select_train_fraction(train_ids, records, 0.5, 42)
         self.assertEqual(subsets[0.5], set(repeated))
+
+    def test_train_fraction_preserves_original_class_proportions(self) -> None:
+        records = {
+            f"image-{index:03d}": {"target": int(index >= 80), "boxes": []}
+            for index in range(100)
+        }
+        selected, _ = prepare_dataset.select_train_fraction(list(records), records, 0.5, 42)
+        positive = sum(records[image_id]["target"] == 1 for image_id in selected)
+        negative = len(selected) - positive
+        self.assertEqual((positive, negative), (10, 40))
 
 
 if __name__ == "__main__":
