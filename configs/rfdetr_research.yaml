@@ -6,13 +6,13 @@ distributed:
   omp_threads: 1
 
 training:
-  epochs: 100
+  epochs: 50
   session_epochs: 40
   session_minutes: 600
-  batch_size: 2
-  grad_accum_steps: 4
+  batch_size: 8
+  grad_accum_steps: 2
   resolution: 512
-  num_workers: 2
+  num_workers: 4
   seed: 42
 
 logging:
