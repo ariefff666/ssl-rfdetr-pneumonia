@@ -229,7 +229,9 @@ def build_train_kwargs(
         args.lr_encoder if args.lr_encoder is not None else train_cfg.get("lr_encoder", 5e-5)
     )
     weight_decay = float(train_cfg.get("weight_decay", 1e-4))
-    lr_scheduler = str(train_cfg.get("lr_scheduler", "cosine"))
+    lr_scheduler = str(
+        args.lr_scheduler if args.lr_scheduler is not None else train_cfg.get("lr_scheduler", "cosine")
+    )
     warmup_epochs = float(train_cfg.get("warmup_epochs", 2))
     if epochs <= warmup_epochs:
         # Avoid spending the entire short smoke run inside LR warmup.
@@ -329,6 +331,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resolution", type=int, default=None, help="Override model input resolution (e.g. 512)")
     parser.add_argument("--lr", type=float, default=None, help="Override decoder learning rate")
     parser.add_argument("--lr-encoder", type=float, default=None, help="Override encoder learning rate")
+    parser.add_argument("--lr-scheduler", type=str, choices=("step", "cosine"), default=None, help="Override LR scheduler")
     parser.add_argument("--eval-interval", type=int, default=None, help="Run validation every N epochs")
     parser.add_argument("--checkpoint-interval", type=int, default=None, help="Save periodic checkpoint every N epochs")
     parser.add_argument("--seed", type=int, default=None, help="Override random seed")

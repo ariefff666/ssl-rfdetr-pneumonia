@@ -99,6 +99,22 @@ class TrainConfigTests(unittest.TestCase):
         disabled = resolve_wandb_settings(cfg["logging"], args_disabled, "run-1", env={"WANDB_API_KEY": "secret-test"})
         self.assertFalse(disabled["enabled"])
 
+    def test_lr_scheduler_cli_override(self) -> None:
+        cfg = self._sample_cfg()
+        args = parse_args(["--epochs", "2", "--batch-size", "2", "--lr-scheduler", "step"])
+        wandb_cfg = resolve_wandb_settings(cfg["logging"], args, "smoke-step", env={})
+        kwargs, _ = build_train_kwargs(
+            cfg=cfg,
+            args=args,
+            dataset_dir=Path("/tmp/ds"),
+            output_dir=Path("/tmp/out"),
+            world_size=2,
+            wandb_settings=wandb_cfg,
+            allowed_fields=None,
+        )
+        self.assertEqual(kwargs["lr_scheduler"], "step")
+        self.assertEqual(kwargs["batch_size"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

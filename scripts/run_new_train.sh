@@ -37,6 +37,7 @@ OVERRIDE_GRAD_ACCUM=""
 OVERRIDE_NUM_WORKERS=""
 OVERRIDE_RESOLUTION=""
 OVERRIDE_EVAL_INTERVAL=""
+OVERRIDE_LR_SCHEDULER=""
 OVERRIDE_RUN_NAME=""
 RUN_SEED="${RUN_SEED:-42}"
 DISABLE_WANDB=0
@@ -88,6 +89,10 @@ while [[ $# -gt 0 ]]; do
         --eval-interval)
             shift
             OVERRIDE_EVAL_INTERVAL="$1"
+            ;;
+        --lr-scheduler)
+            shift
+            OVERRIDE_LR_SCHEDULER="$1"
             ;;
         --seed)
             shift
@@ -161,15 +166,17 @@ if [[ "${SMOKE_MODE}" == "mini" ]]; then
     DATASET_DIR="/kaggle/working/dataset_coco_new_smoke_mini"
     RUN_NAME="${OVERRIDE_RUN_NAME:-rfdetr-smoke-mini-s${RUN_SEED}}"
     OVERRIDE_EPOCHS="${OVERRIDE_EPOCHS:-2}"
-    OVERRIDE_BATCH_SIZE="${OVERRIDE_BATCH_SIZE:-4}"
+    OVERRIDE_BATCH_SIZE="${OVERRIDE_BATCH_SIZE:-2}"
     OVERRIDE_GRAD_ACCUM="${OVERRIDE_GRAD_ACCUM:-1}"
+    OVERRIDE_LR_SCHEDULER="${OVERRIDE_LR_SCHEDULER:-step}"
     PREP_EXTRA_ARGS+=(--max-train-images 128 --max-valid-images 64 --max-test-images 64)
 elif [[ "${SMOKE_MODE}" == "fullval" ]]; then
     DATASET_DIR="/kaggle/working/dataset_coco_new_smoke_fullval"
     RUN_NAME="${OVERRIDE_RUN_NAME:-rfdetr-smoke-fullval-s${RUN_SEED}}"
     OVERRIDE_EPOCHS="${OVERRIDE_EPOCHS:-2}"
-    OVERRIDE_BATCH_SIZE="${OVERRIDE_BATCH_SIZE:-4}"
+    OVERRIDE_BATCH_SIZE="${OVERRIDE_BATCH_SIZE:-2}"
     OVERRIDE_GRAD_ACCUM="${OVERRIDE_GRAD_ACCUM:-1}"
+    OVERRIDE_LR_SCHEDULER="${OVERRIDE_LR_SCHEDULER:-step}"
     PREP_EXTRA_ARGS+=(--max-train-images 128 --max-test-images 64)
 else
     DATASET_DIR="/kaggle/working/dataset_coco_new_frac${FRAC_PCT}"
@@ -238,6 +245,9 @@ fi
 if [[ -n "${OVERRIDE_EVAL_INTERVAL}" ]]; then
     TRAIN_ARGS+=(--eval-interval "${OVERRIDE_EVAL_INTERVAL}")
 fi
+if [[ -n "${OVERRIDE_LR_SCHEDULER}" ]]; then
+    TRAIN_ARGS+=(--lr-scheduler "${OVERRIDE_LR_SCHEDULER}")
+fi
 if [[ "${DISABLE_WANDB}" -eq 1 ]]; then
     TRAIN_ARGS+=(--no-wandb)
 fi
@@ -245,6 +255,9 @@ fi
 echo ""
 echo "=> [Phase 2] Starting RF-DETR Small training..."
 if [[ "${USE_DDP}" -eq 1 ]]; then
+    # Pre-cache pretrained weights on a single process before torchrun so rank 0 and rank 1
+    # do not download to the same file simultaneously.
+    python3 -c "from rfdetr import RFDETRSmall; RFDETRSmall(resolution=${OVERRIDE_RESOLUTION:-512})" >/dev/null 2>&1 || true
     echo "   Launching torchrun with ${TOTAL_GPUS} GPUs..."
     torchrun --standalone --nnodes=1 --nproc_per_node="${TOTAL_GPUS}" \
         -m new_train.train "${TRAIN_ARGS[@]}" \
