@@ -1,223 +1,342 @@
-# Prototipe RF-DETR RSNA dengan Multi-GPU
+# Pipeline RF-DETR RSNA
 
-Folder ini adalah tahap awal perombakan pipeline dan berdiri sendiri. Anda tidak perlu memasang Python, PyTorch, atau mengunduh gambar RSNA ke laptop untuk menjalankan uji ini. Jalankan persiapan data dan training di Kaggle, tempat dataset dilampirkan sebagai input.
+Panduan ini menjelaskan pipeline eksperimen di `new_train/`. Pipeline membandingkan tiga inisialisasi backbone RF-DETR Small pada fraksi data train 25%, 50%, 75%, dan 100%. Satu konfigurasi dijalankan per perintah, sehingga 12 eksperimen dapat dibagi ke beberapa Kaggle Save Version dan tetap dilanjutkan dari checkpoint.
 
-**Penting:** kode saat ini hanya untuk menguji bahwa RF-DETR dapat mulai training dan melewati validasi dengan dua GPU. Training contoh dibatasi dua epoch. Ini belum merupakan training eksperimen skripsi penuh, belum menjalankan tiga mode (baseline, SSL, supervised), dan belum membuat subset final 10/25/50/100% yang bertingkat. Jangan gunakan skor dari uji ini sebagai hasil penelitian.
+## 1. Rancangan Eksperimen
 
-## Isi Folder
+| Mode | Inisialisasi backbone | Peran dalam penelitian |
+|---|---|---|
+| `baseline` | Bobot bawaan RF-DETR Small | Pembanding utama yang tidak diadaptasi ke CXR |
+| `ssl` | Backbone RF-DETR yang diinisialisasi dari checkpoint continual-SSL CXR | Metode yang diuji; checkpoint harus hanya melihat gambar train yang diizinkan protokol |
+| `supervised` | Bobot supervised ImageNet dari `timm/vit_small_patch16_224.augreg_in21k_ft_in1k`, dipetakan ke backbone RF-DETR | Pembanding tambahan, bukan kontrol sempurna karena asal checkpoint dan pemetaan bobot berbeda |
 
-- `prepare_dataset.py`: membaca CSV label RSNA dan folder gambar PNG/JPG, membuat pembagian data tetap, lalu mengeluarkan data dalam format COCO.
-- `train.py`: melatih `RFDETRSmall` dengan `torchrun`. Program sengaja berhenti jika tidak dijalankan dengan sedikitnya dua proses dan dua GPU yang terlihat.
-- `tests/test_prepare_dataset.py`: tes kecil untuk memeriksa pembagian data dan gambar negatif.
+RF-DETR Small memakai backbone keluarga DINOv2/ViT kecil dengan patch 16. Model pembanding supervised **bukan Swin Transformer**: itu Vision Transformer (ViT-S/16) global-attention dari `timm`, dengan pretraining ImageNet-21k lalu fine-tuning ImageNet-1k. Kode memetakan tensor checkpoint tersebut ke struktur encoder RF-DETR; karena itu laporkan sebagai pembanding inisialisasi supervised, bukan sebagai eksperimen yang hanya mengubah label SSL menjadi label supervised tanpa perubahan lain. Detail sumber model ada di [kartu model timm](https://huggingface.co/timm/vit_small_patch16_224.augreg_in21k_ft_in1k).
 
-> Perintah satu baris di bawah memakai tanda `!` agar dijalankan sebagai perintah terminal dari cell Kaggle. Untuk perintah beberapa baris, gunakan cell baru yang baris pertamanya `%%bash`; perintah di dalam cell itu tidak memakai tanda `!`. Kalau menjalankan dari terminal Linux biasa, hapus tanda `!` dan `%%bash`.
+Perbandingan paling terkontrol adalah `baseline` versus `ssl`, dengan arsitektur RF-DETR dan prosedur fine-tuning yang sama. Pertahankan `supervised` sebagai konteks pembanding tambahan. Jangan menjanjikan bahwa SSL pasti menang; tujuan eksperimen adalah mengukur dampaknya.
 
-## Memahami Split Data
+### Fraksi dan pembagian
 
-Anggap setiap gambar seperti soal ujian yang harus dimasukkan ke satu dari tiga map. Map itu tidak boleh berubah-ubah setiap kali model dilatih.
+- Semua gambar berlabel yang tersedia dari CSV Stage 2 dibagi sekali menjadi train/valid/test lokal dengan rasio 80/10/10.
+- `valid` dan `test` berisi gambar positif dan negatif, dan tidak di-downsample.
+- Gambar train untuk fraksi-fraksi dibuat bertingkat: train-25 adalah bagian dari train-50, train-50 bagian dari train-75, dan train-75 bagian dari train-100.
+- Gunakan file manifest yang sama pada seluruh mode dan fraksi. Seed membuat pembagian awal deterministik; manifest yang disimpan menjadi catatan final identitas gambar.
+- `patientId` pada berkas RSNA adalah identifier gambar/pemeriksaan. Jangan menyebut split ini patient-level kecuali tersedia dan digunakan pemetaan pasien yang dapat diverifikasi.
+- Test lokal diambil dari data berlabel yang tersedia. Itu bukan hidden test resmi kompetisi RSNA.
 
-- **Train**: gambar untuk model belajar.
-- **Validation (valid)**: gambar untuk memilih checkpoint, memeriksa perkembangan, dan menentukan parameter seperti confidence threshold.
-- **Test**: gambar yang disimpan untuk pemeriksaan terakhir. Jangan memilih checkpoint atau threshold berdasarkan test.
+Fraksi 25/50/75/100 dipilih agar kenaikan data berjarak sama dan jumlah konfigurasi tetap dapat dikelola. Ini pilihan desain, bukan standar universal. Literatur deteksi medis di RSNA juga memakai skema fraksi lain, misalnya 1/10/100%; jadi jelaskan alasan desain, jangan menyebut pola tertentu sebagai ketentuan literatur. Contoh: [MLIP, CVPR 2024](https://openaccess.thecvf.com/content/CVPR2024/papers/Li_MLIP_Enhancing_Medical_Visual_Representation_with_Divergence_Encoder_and_Knowledge-guided_CVPR_2024_paper.pdf).
 
-### Rekomendasi Untuk RSNA
+## 2. Input Kaggle
 
-Dataset test asli kompetisi RSNA tidak menyediakan label publik. Karena itu, ambil gambar berlabel yang tersedia pada CSV Stage 2, lalu bagi sendiri. Untuk prototipe ini rekomendasinya adalah:
+Siapkan notebook Kaggle dengan accelerator **GPU T4 x2** (atau dua GPU lain yang tersedia), lalu lampirkan:
 
-- 80% untuk train,
-- 10% untuk validation,
-- 10% untuk test lokal.
+1. Dataset gambar PNG RSNA dan `stage_2_train_labels.csv` yang cocok satu sama lain.
+2. Dataset checkpoint `backbone_epoch_100.pth` untuk mode SSL, apabila run epoch 100 berakhir bersih dan checkpoint itu hanya dilatih dengan gambar train yang diizinkan. Jika asal data checkpoint tidak dapat dipastikan, jangan gunakan sebagai hasil konfirmatori; latih ulang backbone dengan split tetap atau laporkan sebagai eksperimen eksploratif. `backbone_epoch_50 (p16).pth` adalah alternatif untuk audit/ablation, bukan input yang harus dilampirkan bersamaan.
+3. Kode `new_train/` dari satu commit Git yang tetap. Jangan clone branch yang terus berubah untuk run yang akan dibandingkan.
 
-Contoh mudah: kalau ada 1.000 gambar unik, kira-kira 800 masuk train, 100 validation, dan 100 test. Jumlah sebenarnya dihitung dari gambar unik di CSV, bukan jumlah baris CSV.
+Mode `baseline` tidak memerlukan checkpoint backbone tambahan. Mode `supervised` mengunduh checkpoint timm dari Hugging Face bila Internet Kaggle aktif. Sebagai alternatif, unduh/siapkan checkpoint itu sebagai input Kaggle dan berikan `--supervised-checkpoint`.
 
-> Pembagian 80/10/10 bukan satu-satunya angka yang benar. Yang paling penting adalah menetapkannya sebelum eksperimen, menyimpan daftar pembagiannya, menggunakan daftar yang sama untuk semua mode, dan menjelaskan bahwa test lokal bukan Kaggle hidden test.
+Tambahkan key `WANDB_API_KEY` pada Kaggle Secrets bila ingin log ke W&B yang kini tersedia melalui Forge. SDK Python dan logger yang digunakan tetap `wandb`/`WandbLogger`; perubahan nama produk tidak mengubah nama paket Python. Opsional, tambahkan `WANDB_ENTITY` sebagai environment variable. Keterangan produk: [Weights & Biases di Forge](https://coreweave.com/companies/weights-and-biases).
 
-Skrip membagi berdasarkan `Target` agar perbandingan gambar positif (ada opacity/bounding box) dan negatif (tidak ada box) kurang lebih terjaga pada tiap split. Satu gambar positif dapat memiliki beberapa baris di CSV karena punya beberapa bounding box. Skrip menggabungkan baris-baris tersebut menjadi satu gambar beserta semua box-nya sebelum membuat split. Jangan membagi CSV per baris; itu dapat membuat box dari gambar yang sama tersebar ke split berbeda.
+### Sel notebook yang disarankan
 
-RSNA `patientId` pada CSV adalah ID pemeriksaan/gambar, bukan jaminan ID pasien sebenarnya. Jika Anda mempunyai mapping pasien yang benar-benar bisa diverifikasi, berikan mapping itu ke `--group-map-csv` agar semua pemeriksaan dari pasien yang sama masuk ke satu split. Jangan membuat group ID perkiraan. Jika mapping yang dapat dipercaya tidak ada, gunakan split per gambar seperti default, lalu sebutkan potensi kebocoran antar-pemeriksaan sebagai keterbatasan penelitian.
+Jalankan sel berikut berurutan. Simpan notebook, kemudian gunakan **Save Version → Save & Run All** untuk menjalankan tanpa membiarkan browser tetap terbuka. Log perintah juga disimpan di `/kaggle/working/research/logs/` dan ikut menjadi output versi notebook jika proses berakhir normal. Kaggle membatasi lama satu sesi notebook; perintah training di bawah meminta berhenti dengan rapi jauh sebelum batas sesi dan menyimpan checkpoint. Rujuk [dokumentasi Kaggle Notebooks](https://www.kaggle.com/docs/notebooks) untuk batas dan perilaku output terkini.
 
-### Apa Maksud “Split Manual” Yang Disarankan?
-
-Tidak perlu memindahkan ribuan gambar satu per satu secara manual. Cara yang lebih aman adalah membuat satu **manifest**, yaitu tabel kecil yang mencatat `image_id`, label, dan nama split untuk setiap gambar. Skrip membuat file `rsna_split_manifest.csv` dengan seed awal 42. Simpan file ini dan pakai kembali di semua run. Seed membantu membuat pembagian pertama yang deterministik; manifest adalah catatan final yang memastikan pembagian tidak berubah.
-
-Saat eksperimen fraksi data dimulai, semua fraksi harus memakai gambar validation dan test yang sama. Subset train juga sebaiknya **bertingkat/nested**:
-
-- train 10% merupakan bagian dari train 25%,
-- train 25% merupakan bagian dari train 50%,
-- train 50% merupakan bagian dari train 100%.
-
-Bayangkan daftar 100 gambar yang sama: fraksi 10% memakai 10 gambar pertama, fraksi 25% memakai 25 gambar pertama, fraksi 50% memakai 50 gambar pertama, dan fraksi 100% memakai semuanya. Pada eksperimen nyata urutannya diacak secara deterministik dan positif/negatif dijaga proporsinya. Dengan cara ini perbedaan hasil lebih mudah dikaitkan dengan jumlah data, bukan karena setiap fraksi kebetulan mendapat gambar yang berbeda-beda. **Pembuatan fraksi bertingkat belum tersedia di prototipe ini.**
-
-Untuk SSL, gunakan hanya gambar dari bagian train yang diizinkan protokol penelitian. Jangan menggunakan gambar validation/test untuk melatih backbone atau memilih checkpoint SSL. Kalau memang ingin menguji SSL transduktif dengan semua gambar tanpa label, itu eksperimen berbeda dan harus disebutkan secara terbuka.
-
-## Persiapan Di Kaggle
-
-1. Buat atau buka Kaggle Notebook. Pilih accelerator yang menyediakan minimal dua GPU. Kuota/jenis GPU yang tersedia dapat berbeda antar akun dan waktu.
-2. Tambahkan dataset RSNA PNG yang sudah Anda gunakan sebagai **Notebook Input**. Dataset tidak perlu diunduh ke laptop. Skrip ini mengharapkan CSV `stage_2_train_labels.csv` dan folder gambar PNG/JPG, bukan file DICOM mentah.
-3. Sediakan folder `new_train` di notebook. Pilih salah satu cara berikut:
-
-   - **Clone repository setelah kode di-push:** jalankan `!git clone --depth 1 https://github.com/ariefff666/ssl-rfdetr-pneumonia.git /kaggle/working/ssl-rfdetr-pneumonia`, lalu pada cell berikutnya jalankan `%cd /kaggle/working/ssl-rfdetr-pneumonia`. Cara ini perlu akses ke repository dari Kaggle. Jika repository privat, gunakan cara upload kode atau siapkan akses privat dengan aman; jangan menaruh token GitHub di notebook publik.
-   - **Upload kode saja:** buat/upload dataset Kaggle kecil yang berisi folder `new_train`, lalu salin folder itu dari `/kaggle/input/...` ke `/kaggle/working/` sebelum menjalankan perintah. Yang dipindahkan hanya kode dan dokumentasi, bukan ribuan gambar.
-
-   Pastikan working directory notebook adalah root repository, yaitu folder yang memiliki `new_train/` dan `docs/`. Jangan mengunggah ulang semua gambar hanya untuk menjalankan kode.
-4. Cek lokasi data dan GPU:
-
-   ```bash
-   !find /kaggle/input -name stage_2_train_labels.csv
-   !find /kaggle/input -type d -name stage_2_train_images_png
-   !nvidia-smi
-   ```
-
-   Skrip memiliki path default ke dataset yang pernah dipakai proyek ini. Kalau hasil `find` menunjukkan lokasi berbeda, masukkan lokasi tersebut lewat `--labels-csv` dan `--images-dir` pada perintah `prepare_dataset.py`.
-
-5. Cek Python Notebook melihat GPU dan versi paket RF-DETR:
-
-   ```python
-   import torch
-   print("PyTorch:", torch.__version__)
-   print("CUDA aktif:", torch.cuda.is_available())
-   print("Jumlah GPU terlihat:", torch.cuda.device_count())
-   ```
-
-   ```bash
-   !python -c "import importlib.metadata as m; print('RF-DETR:', m.version('rfdetr'))"
-   !python -c "import rfdetr.training; import faster_coco_eval; print('Dependensi training RF-DETR siap')"
-   ```
-
-   Penting: `import rfdetr` saja belum membuktikan dependensi training tersedia. Instalasi dasar `pip install rfdetr` dapat berhasil, tetapi training membutuhkan extra `train`. Jika pemeriksaan kedua gagal, terutama dengan `No module named 'faster_coco_eval'`, lihat versi yang tercetak di perintah pertama, lalu jalankan di cell terpisah (ganti `VERSI_RFDTR` dengan nomor versi itu):
-
-   ```bash
-   !python -m pip install "rfdetr[train,loggers]==VERSI_RFDTR"
-   ```
-
-   Pemakaian extra training mengikuti [dokumentasi training RF-DETR](https://github.com/roboflow/rf-detr/blob/develop/docs/learn/train/index.md); perintah di atas juga menyertakan extra `loggers` sesuai pesan error dari versi paket yang sedang digunakan. Setelah instalasi, ulangi pemeriksaan kedua. Jangan jalankan `torchrun` sebelum pemeriksaan itu berhasil. Jangan menjalankan `pip install -U torch` atau mengganti CUDA secara sembarang karena versi PyTorch/CUDA harus cocok dengan runtime Kaggle. Catat versi paket (`pip show rfdetr torch`) untuk hasil yang bisa diulang. Instalasi di laptop lokal tidak diperlukan.
-
-## Tahap 1: Smoke Test
-
-Tujuannya hanya memastikan skrip, data COCO, dua proses, dan validasi dasar bisa berjalan. Skrip tetap membuat manifest untuk seluruh gambar, tetapi mengekspor maksimal 128 gambar train dan 64 validation agar uji cepat. Gambar aslinya disymlink dari input Kaggle sehingga tidak disalin berkali-kali. Training memakai progress bar `tqdm`; cell yang menjalankan `torchrun` tetap berstatus berjalan sampai semua epoch dan validasi selesai.
-
-Jalankan dari root repository:
+### Sel 1: Periksa GPU, input, dan kode
 
 ```bash
 %%bash
-python new_train/prepare_dataset.py \
-  --output-dir /kaggle/working/rsna_coco_smoke \
-  --manifest-path /kaggle/working/rsna_split_manifest.csv \
-  --splits train valid \
-  --max-train-images 128 \
-  --max-valid-images 64
+set -euo pipefail
+nvidia-smi
+find /kaggle/input -name stage_2_train_labels.csv -print
+find /kaggle/input -type f \( -name 'backbone_epoch_100.pth' -o -name 'backbone_epoch_50 (p16).pth' \) -print
+find /kaggle/input -type d -print | head -80
 ```
 
-Kalau path data berbeda dari default, tambahkan misalnya:
+Pastikan dua GPU terlihat. Catat path yang ditemukan. Untuk repository publik, checkout commit tertentu, bukan branch bergerak:
+
+```bash
+%%bash
+set -euo pipefail
+git clone https://github.com/ariefff666/ssl-rfdetr-pneumonia.git /kaggle/working/ssl-rfdetr-pneumonia
+cd /kaggle/working/ssl-rfdetr-pneumonia
+COMMIT_SHA="GANTI_DENGAN_COMMIT_SHA"
+git checkout "$COMMIT_SHA"
+```
+
+Jika repository privat, jangan menaruh token di notebook yang dapat dipublikasikan. Unggah snapshot kode kecil sebagai input notebook, lalu salin `new_train/` ke `/kaggle/working/`.
+
+### Sel 2: Periksa dependency
+
+```python
+import torch
+print("PyTorch:", torch.__version__)
+print("CUDA aktif:", torch.cuda.is_available())
+print("GPU terlihat:", torch.cuda.device_count())
+```
+
+```bash
+!python -c "import importlib.metadata as m; print('RF-DETR:', m.version('rfdetr')); import rfdetr.training; import faster_coco_eval; print('Dependensi train siap')"
+```
+
+Jangan memasang ulang dependency jika pemeriksaan lolos. Bila paket training memang hilang, cocokkan versi RF-DETR dengan versi yang sudah terpasang lalu pasang extra yang sesuai, tanpa meng-upgrade PyTorch/CUDA secara terpisah:
+
+```bash
+!python -m pip install "rfdetr[train,loggers]==VERSI_RFDTR_YANG_TERCATAT"
+```
+
+Setelah instalasi, restart session bila notebook meminta, lalu ulangi pemeriksaan. Dokumen upstream: [RF-DETR training](https://github.com/roboflow/rf-detr/blob/develop/docs/learn/train/index.md).
+
+### Sel 3: Siapkan secret Forge/W&B dan folder output
+
+```python
+import os
+from kaggle_secrets import UserSecretsClient
+
+os.environ["WANDB_API_KEY"] = UserSecretsClient().get_secret("WANDB_API_KEY")
+# Opsional: isi entity/team akun W&B Anda.
+# os.environ["WANDB_ENTITY"] = "nama-entity"
+```
+
+```bash
+%%bash
+mkdir -p /kaggle/working/research/{runs,evaluations,visualizations,logs,manifests}
+```
+
+Untuk run tanpa Forge, tambahkan `--no-wandb` pada perintah train. File CSV lokal tetap ditulis.
+
+### Sel 4: Pulihkan hasil run sebelumnya, jika melanjutkan
+
+Save Version berjalan di session terpisah. Agar eksperimen dapat resume, tambahkan output notebook versi sebelumnya melalui **Add Input → Notebook Output**. Cari file yang dibutuhkan:
+
+```bash
+!find /kaggle/input -name last.ckpt -o -name progress.json -o -name run_config.json
+```
+
+Temukan root output terdahulu yang berisi folder `research/`, kemudian salin ke lokasi kerja yang sama. Ganti `PATH_OUTPUT_NOTEBOOK_SEBELUMNYA` dengan path yang benar dari hasil pencarian:
+
+```bash
+%%bash
+set -euo pipefail
+PREVIOUS="/kaggle/input/PATH_OUTPUT_NOTEBOOK_SEBELUMNYA"
+mkdir -p /kaggle/working/research
+cp -a "$PREVIOUS/research/." /kaggle/working/research/
+```
+
+Jangan salin hanya `last.ckpt`: `run_config.json` dan `progress.json` harus ikut. Pertahankan path output, mode, fraksi, seed, batch size, jumlah epoch, split manifest, dan commit kode. `train.py` akan menolak resume jika sidik jari kode/data atau konfigurasi penting berbeda.
+
+Jika belum pernah menjalankan eksperimen, lewati sel ini. Jangan menghapus folder hasil yang sudah dipulihkan.
+
+### Sel 5: Buat split tetap dan ekspor empat fraksi
+
+Isi dua path berikut berdasarkan Sel 1. Pertama kali skrip berjalan, ia membuat manifest split. Simpan file kecil itu bersama output. Pada versi berikutnya pulihkan manifest tersebut dari output sebelumnya; jangan membuat split baru.
+
+```bash
+%%bash
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+LABELS=/kaggle/input/NAMA_DATASET/stage_2_train_labels.csv
+IMAGES=/kaggle/input/NAMA_DATASET/stage_2_train_images_png
+MANIFEST=/kaggle/working/research/manifests/rsna_split_manifest.csv
+
+for FRACTION in 0.25 0.50 0.75 1.00; do
+  PCT=$(python -c "print(int(float('$FRACTION') * 100))")
+  python "$REPO/new_train/prepare_dataset.py" \
+    --labels-csv "$LABELS" \
+    --images-dir "$IMAGES" \
+    --output-dir "/kaggle/working/rsna_coco/frac${PCT}" \
+    --manifest-path "$MANIFEST" \
+    --seed 42 \
+    --train-fraction "$FRACTION" \
+    --splits train valid test
+done
+```
+
+Periksa `dataset_summary.json` pada setiap folder. Jumlah gambar valid/test harus tetap sama untuk semua fraksi; yang berubah hanya jumlah gambar train. Ekspor memakai symlink bila filesystem mengizinkan, sehingga gambar tidak diduplikasi di working directory.
+
+#### Smoke test DDP (opsional, hasil bukan hasil penelitian)
+
+Sebelum run utama, uji pipeline dengan jumlah kecil pada ketiga split. Gunakan manifest dan folder output terpisah agar subset smoke tidak tertukar dengan data eksperimen:
+
+```bash
+%%bash
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+LABELS=/kaggle/input/NAMA_DATASET/stage_2_train_labels.csv
+IMAGES=/kaggle/input/NAMA_DATASET/stage_2_train_images_png
+SMOKE_DATA=/kaggle/working/rsna_coco_smoke
+
+python "$REPO/new_train/prepare_dataset.py" \
+  --labels-csv "$LABELS" --images-dir "$IMAGES" \
+  --output-dir "$SMOKE_DATA" \
+  --manifest-path /kaggle/working/research/manifests/smoke_manifest.csv \
+  --seed 42 --train-fraction 1.0 --splits train valid test \
+  --max-train-images 128 --max-valid-images 64 --max-test-images 64
+
+PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
+  "$REPO/new_train/train.py" \
+  --mode baseline --dataset-dir "$SMOKE_DATA" \
+  --output-dir /kaggle/working/research/runs/smoke/ddp2-seed42 \
+  --fraction 1.0 --epochs 2 --session-epochs 2 --session-minutes 60 \
+  --batch-size 2 --grad-accum-steps 1 --resolution 512 \
+  --num-workers 2 --seed 42 --no-wandb \
+  2>&1 | tee /kaggle/working/research/logs/smoke-ddp2-seed42.log
+```
+
+Jalankan split smoke hanya untuk memeriksa import, forward/backward, validasi, checkpoint, dan penyelesaian dua rank. Jangan gunakan metrik atau checkpoint smoke sebagai hasil; lanjutkan ke eksperimen memakai empat folder fraksi penuh di atas.
+
+### Sel 6: Jalankan satu eksperimen training
+
+Ganti `MODE` dan `FRACTION` untuk setiap eksperimen. Mulailah dari satu fraksi kecil yang sudah diekspor. Contoh baseline 25%:
+
+```bash
+%%bash
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+MODE=baseline
+FRACTION=0.25
+PCT=25
+SEED=42
+DATA="/kaggle/working/rsna_coco/frac${PCT}"
+OUT="/kaggle/working/research/runs/frac${PCT}/${MODE}/seed${SEED}"
+LOG="/kaggle/working/research/logs/frac${PCT}_${MODE}_seed${SEED}.log"
+mkdir -p "$(dirname "$OUT")" "$(dirname "$LOG")"
+
+PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
+  "$REPO/new_train/train.py" \
+  --mode "$MODE" \
+  --dataset-dir "$DATA" \
+  --output-dir "$OUT" \
+  --fraction "$FRACTION" \
+  --epochs 100 \
+  --session-epochs 40 \
+  --session-minutes 600 \
+  --batch-size 2 \
+  --grad-accum-steps 4 \
+  --resolution 512 \
+  --num-workers 2 \
+  --seed "$SEED" \
+  --wandb-project rfdetr-rsna-research \
+  2>&1 | tee -a "$LOG"
+```
+
+`set -o pipefail` memastikan error `torchrun` tidak tersembunyi oleh `tee`. Log terminal terlihat saat cell berjalan sekaligus tersimpan ke file. Dashboard Forge/W&B melanjutkan run yang sama saat resume karena identitas run dibuat stabil dari konfigurasi/output.
+
+Mode SSL menambahkan argumen ini pada perintah yang sama:
 
 ```text
---labels-csv "/kaggle/input/NAMA_DATASET/stage_2_train_labels.csv"
---images-dir "/kaggle/input/NAMA_DATASET/stage_2_train_images_png"
+--ssl-checkpoint "/kaggle/input/NAMA_DATASET_SSL/backbone_epoch_100.pth"
 ```
 
-Periksa file `/kaggle/working/rsna_coco_smoke/dataset_summary.json`. Pastikan jumlah positive dan negative bukan nol. Setelah itu jalankan training dua GPU:
+Mode supervised boleh memakai bobot default kode (unduh dari timm) atau menambahkan:
+
+```text
+--supervised-checkpoint "/kaggle/input/NAMA_CHECKPOINT_SUPERVISED/checkpoint.pth"
+```
+
+Training meminta berhenti bersih pada boundary checkpoint setiap dua epoch, paling lama 40 epoch atau 600 menit per sesi. `last.ckpt` menyimpan state resume; `progress.json` mencatat epoch terakhir; `run_status.json` menunjukkan apakah 100 epoch sudah selesai. Setelah sebuah run selesai, `last.ckpt` besar dihapus, sedangkan checkpoint model terbaik, CSV metric, konfigurasi, dan log tetap disimpan. Jika Kaggle menghentikan proses tidak normal, pulihkan output terakhir yang berhasil disimpan dan lanjutkan dengan perintah identik.
+
+Output notebook tidak boleh dianggap tersimpan sebelum Save Version selesai sukses. Setelah proses selesai, pastikan versi notebook menampilkan log dan file `research/` pada Output. Lampirkan output versi terbaru sebagai input sebelum sesi resume berikutnya.
+
+### Sel 7: Ulangi untuk semua mode dan fraksi
+
+Jalankan 12 kombinasi, satu per satu. Ubah nilai `MODE`, `FRACTION`, dan `PCT` pada Sel 6:
+
+```text
+baseline:   25, 50, 75, 100
+ssl:        25, 50, 75, 100
+supervised: 25, 50, 75, 100
+```
+
+Untuk mengulang seed, buat `SEED=43` (atau seed lain) dan output baru `.../seed43`; jangan menimpa run sebelumnya. Jika satu sesi tidak cukup untuk konfigurasi tertentu, pulihkan output notebook yang sesuai dan gunakan kembali path run yang sama. Jangan mengganti output path ketika resume.
+
+### Sel 8: Evaluasi validation, lalu test
+
+Pilih `checkpoint_best_total.pth` dari run yang selesai. Jalankan validation lebih dahulu; confidence threshold dipilih hanya dari validation:
 
 ```bash
 %%bash
-PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
-  new_train/train.py \
-  --dataset-dir /kaggle/working/rsna_coco_smoke \
-  --output-dir /kaggle/working/runs/ddp-smoke \
-  --epochs 2 \
-  --batch-size 2 \
-  --seed 42
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+PCT=25
+MODE=baseline
+SEED=42
+DATA="/kaggle/working/rsna_coco/frac${PCT}"
+RUN="/kaggle/working/research/runs/frac${PCT}/${MODE}/seed${SEED}"
+CKPT="$RUN/checkpoint_best_total.pth"
+VALID_JSON="/kaggle/working/research/evaluations/frac${PCT}/${MODE}/seed${SEED}/valid.json"
+
+python "$REPO/new_train/evaluate.py" \
+  --dataset-dir "$DATA" --checkpoint "$CKPT" --split valid \
+  --output "$VALID_JSON" --mode "$MODE" \
+  --fraction "$(python -c "print($PCT / 100)")" \
+  --wandb --wandb-run-id "$(python -c "import json; print(json.load(open('$RUN/run_config.json'))['wandb_run_id'])")" \
+  --wandb-project rfdetr-rsna-research
 ```
 
-Di awal log harus ada dua pesan `[DDP preflight]`, satu untuk rank `0/2` dan satu untuk `1/2`, dengan GPU yang sesuai. `--batch-size 2` berarti dua gambar per GPU; dengan dua GPU, effective batch size nominalnya 4. Kalau Kaggle hanya menampilkan satu GPU, jangan menghapus pemeriksaan di skrip: ubah accelerator/session agar dua GPU tersedia.
-
-## Tahap 2: Uji Validasi Penuh Untuk Deadlock
-
-Smoke test dengan 64 gambar validation mungkin tidak memunculkan masalah lama. Tahap ini tetap melatih hanya 128 gambar, tetapi memakai semua gambar validation, termasuk yang tidak punya bounding box. Gunakan manifest yang sama:
+Setelah semua keputusan model/checkpoint dikunci, jalankan test dengan threshold validation yang sama:
 
 ```bash
 %%bash
-python new_train/prepare_dataset.py \
-  --output-dir /kaggle/working/rsna_coco_ddp_fullval \
-  --manifest-path /kaggle/working/rsna_split_manifest.csv \
-  --splits train valid \
-  --max-train-images 128
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+PCT=25
+MODE=baseline
+SEED=42
+DATA="/kaggle/working/rsna_coco/frac${PCT}"
+RUN="/kaggle/working/research/runs/frac${PCT}/${MODE}/seed${SEED}"
+VALID_JSON="/kaggle/working/research/evaluations/frac${PCT}/${MODE}/seed${SEED}/valid.json"
+TEST_JSON="/kaggle/working/research/evaluations/frac${PCT}/${MODE}/seed${SEED}/test.json"
+THRESHOLD=$(python -c "import json; print(json.load(open('$VALID_JSON'))['confidence_threshold'])")
+
+python "$REPO/new_train/evaluate.py" \
+  --dataset-dir "$DATA" --checkpoint "$RUN/checkpoint_best_total.pth" --split test \
+  --output "$TEST_JSON" --mode "$MODE" \
+  --fraction "$(python -c "print($PCT / 100)")" --conf-threshold "$THRESHOLD" \
+  --wandb --wandb-run-id "$(python -c "import json; print(json.load(open('$RUN/run_config.json'))['wandb_run_id'])")" \
+  --wandb-project rfdetr-rsna-research
 ```
 
-Perintah ini sengaja tidak memiliki `--max-valid-images`, jadi validation tidak dipotong. Periksa `dataset_summary.json`: bagian `valid` harus menunjukkan jumlah gambar validation penuh. Lalu jalankan dengan folder output baru:
+Evaluator menyimpan JSON metric dan prediksi per gambar. Skor utama `rsna_competition_map_40_75` mengikuti rumus challenge pada IoU 0,40--0,75 dan menghitung seluruh citra; citra tanpa ground truth mendapat skor nol dan tetap masuk rata-rata. Confidence hanya mengurutkan kotak ketika pencocokan dilakukan. Ambang confidence untuk metrik operasional dipilih pada validation berdasarkan F1@IoU 0,50; skor RSNA setelah ambang dan F1/precision/recall adalah metrik tambahan, bukan skor challenge utama. Evaluator juga mencatat false-positive rate dan FP per citra negatif. COCO mAP@[0,50:0,95] memakai batas 100 deteksi/citra; mAR@500 dihitung terpisah dengan batas 500. Jangan memilih threshold, checkpoint, atau post-processing dari test. Definisi resmi: [RSNA challenge evaluation](https://www.kaggle.com/competitions/rsna-pneumonia-detection-challenge/overview/evaluation).
+
+## 3. Visualisasi Perbandingan
+
+Setelah folder evaluasi beberapa mode tersedia, gabungkan hasil tanpa melatih ulang model:
 
 ```bash
 %%bash
-PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
-  new_train/train.py \
-  --dataset-dir /kaggle/working/rsna_coco_ddp_fullval \
-  --output-dir /kaggle/working/runs/ddp-fullval-2ep \
-  --epochs 2 \
-  --batch-size 2 \
-  --seed 42
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+python "$REPO/new_train/visualize.py" \
+  --runs-root /kaggle/working/research/runs \
+  --evaluations-root /kaggle/working/research/evaluations \
+  --dataset-dir /kaggle/working/rsna_coco/frac25 \
+  --output-dir /kaggle/working/research/visualizations
 ```
 
-Perhatikan apakah validation selesai dan epoch berikutnya dimulai. Kalau dua epoch lolos, artinya deadlock belum terulang pada konfigurasi sederhana ini; itu belum membuktikan semua callback, ukuran batch, checkpoint, dan training panjang bebas deadlock.
+Satu mode saja tetap dapat dievaluasi dan dilatih kurvanya. Untuk comparison lintas mode/fraksi, semua JSON dan `metrics.csv` dari run sebelumnya harus tersedia di bawah `runs-root` dan `evaluations-root`; pulihkan output notebook terdahulu sebelum membuat grafik. `visualize.py` membuat tabel CSV, kurva validasi, kurva skor test terhadap fraksi (bila tersedia), dan contoh kasus TP/FP/FN dari validation.
 
-## Menjaga Hasil Tetap Bisa Diulang
+## 4. Forge/W&B dan Metrik
 
-1. Saat pertama kali membuat split, simpan `rsna_split_manifest.csv`. File ini kecil. Simpan sebagai output Notebook atau unduh file manifest saja lalu lampirkan kembali sebagai Kaggle Input di sesi berikutnya. Tidak perlu menyimpan/download gambar untuk mempertahankan split.
-2. Setiap menjalankan ulang `prepare_dataset.py`, teruskan path manifest yang sama. Jika file manifest sudah ada, skrip akan memakainya dan memeriksa ID/label. Jangan membuat manifest baru untuk mode SSL, baseline, atau supervised.
-3. Jangan mengubah validation/test setelah melihat skor. Jangan memilih threshold dari test.
-4. Simpan `run_config.json`, hash/versi kode, versi PyTorch/RF-DETR, seed, manifest, dan checkpoint yang dipakai.
-5. Folder gambar hasil ekspor hanya berisi symlink. Pertahankan folder input Kaggle sebagai sumber; jangan menganggap symlink sebagai salinan arsip yang bisa berdiri sendiri.
+`WandbLogger` menerima metric dari trainer RF-DETR, termasuk metric loss/train, learning rate, dan metric validation yang diekspor oleh versi RF-DETR terpasang. Perintah standalone di atas melanjutkan run yang sama berdasarkan `wandb_run_id` pada `run_config.json`, lalu mencatat RSNA challenge mAP, skor RSNA setelah ambang, COCO mAP/mAR, threshold, precision/recall/F1, serta false-positive rate pada citra negatif. Bila mengetahui global step checkpoint terbaik, tambahkan `--wandb-global-step ANGKA` agar titik evaluasi membawa field `trainer/global_step`; tanpa opsi itu, metrik tetap tercatat tetapi sumbu step mengikuti pencatatan W&B. Evaluasi validasi dan test memakai nama metric terpisah. Periksa hasilnya pada smoke run sebelum eksperimen panjang.
 
-## Batasan Tahap Ini Dan Rencana Tiga Mode
+Variasi angka antar-run masih mungkin terjadi meskipun seed ditetapkan, karena operasi GPU dan perbedaan versi library. Simpan commit kode, manifest/hash data, versi paket, seed, konfigurasi, dan checkpoint. Untuk klaim statistik, jalankan beberapa seed independen bila kuota memungkinkan; jangan memperlakukan gambar-gambar test sebagai replikasi training independen. Kajian reprodusibilitas MIDL membahas variasi akibat pengulangan training pada medical imaging: [Bosma et al., MIDL 2023](https://proceedings.mlr.press/v227/bosma24a.html).
 
-Prototipe sekarang hanya menguji baseline `RFDETRSmall`. Sesudah uji DDP berhasil, barulah pipeline dilengkapi secara terpisah untuk tiga perbandingan:
+## 5. Checklist Sebelum Tidur / Save Version
 
-1. **Baseline RF-DETR:** inisialisasi bawaan RF-DETR yang versinya dipatok.
-2. **Continual SSL:** backbone keluarga DINOv2 yang sudah dilanjutkan pretraining pada CXR, termasuk `backbone_epoch_100.pth`. Untuk klaim yang bersih, batasi gambar SSL ke bagian train split.
-3. **Backbone supervised:** kode lama memakai `timm.create_model("vit_small_patch16_224", pretrained=True)` dan memetakan bobotnya ke encoder RF-DETR. Arsitekturnya ViT-S/16: patch 16×16, embedding 384, 12 blok, 6 attention heads. `pretrained=True` tidak cukup untuk mengidentifikasi checkpoint; catat versi `timm`, tag bobot yang benar-benar terpilih, hash checkpoint, serta tensor yang gagal dimuat.
+- Notebook menjalankan **Save & Run All**, bukan hanya menjalankan cell training interaktif.
+- Input dataset, path CSV, path gambar, dan checkpoint SSL benar.
+- Dua GPU terlihat, dependency training berhasil di-import, dan Forge secret tersedia atau `--no-wandb` diberikan.
+- Manifest tetap dipakai dan tidak dibuat ulang.
+- Training cell menulis ke `/kaggle/working/research/`; log masuk ke file melalui `tee`.
+- `session-minutes` disetel di bawah hard timeout Kaggle; checkpoint interval tetap 2 epoch.
+- Setelah versi selesai, cek `run_status.json`, `progress.json`, `last.ckpt` bila run belum selesai, `metrics.csv`, `run_config.json`, dan checkpoint terbaik.
+- Untuk resume, lampirkan output versi sebelumnya dan pulihkan seluruh folder `research/` sebelum cell training.
+- Jangan memulai evaluation test sebelum threshold validation dan checkpoint final ditetapkan.
 
-Log lama menunjukkan potensi beda patch size/positional encoding antara backbone RF-DETR dan ViT-S/16. Karena itu, mode ketiga jangan langsung dianggap hanya berbeda pada “supervised vs SSL”. Audit dulu model config dan bobot yang berhasil dimuat. Untuk efek continual SSL yang paling terkontrol, perbandingan utama sebaiknya backbone RF-DETR/DINOv2 original versus versi DINOv2 yang sama setelah continual SSL; supervised ViT bisa menjadi pembanding tambahan.
+## 6. Pengujian Kode Lokal
 
-## Evaluasi Dan Hasil Lama
+```bash
+python -m unittest discover -s new_train/tests -v
+python -m compileall -q new_train
+```
 
-Jadikan skor official RSNA sebagai metrik utama, dengan IoU 0,40 sampai 0,75 bertahap 0,05. COCO mAP@[0,50:0,95] dapat dilaporkan sebagai metrik tambahan, tetapi jangan menyebutnya skor official RSNA. Pilih checkpoint dan threshold memakai validation, lalu bekukan keputusan itu sebelum test dibuka. Simpan prediksi mentah supaya evaluasi bisa diperiksa.
-
-Jangan langsung memakai angka all-image RSNA dari kode lama. Di `src/evaluate_rsna.py`, citra tanpa ground truth dan tanpa prediksi diberi nilai 1,0 dan ikut dirata-ratakan. Host kompetisi RSNA menjelaskan kasus kosong-kosong seharusnya dikeluarkan dari rata-rata; sedangkan citra tanpa ground truth yang mendapat false positive bernilai 0 dan tetap dihitung. Karena citra negatif mendominasi, perlakuan lama dapat menggelembungkan skor. Evaluator resmi harus diperbaiki dan diuji sebelum angka lama digunakan dalam skripsi.
-
-> Log evaluasi test lama juga mencari `Best conf` pada split test. Angka test yang dipilih menggunakan threshold terbaik dari test bukan evaluasi holdout yang jujur. Threshold harus dipilih di validation dan dipakai apa adanya pada test.
-
-Untuk hasil akhir, jalankan beberapa seed jika waktu/kuota memungkinkan dan laporkan hasil tiap seed serta ketidakpastiannya. Jangan menganggap empat fraksi data sebagai empat pengulangan independen. Bootstrap berpasangan pada gambar test yang sama lebih sesuai untuk ketidakpastian skor lokalisasi; McNemar hanya untuk outcome klasifikasi biner pada threshold tetap. GPU dapat memberi hasil berbeda walau seed sama, jadi simpan semua versi kode, konfigurasi dan checkpoint.
-
-## Catatan Penelitian
-
-Penelusuran ini adalah peta literatur awal, bukan tinjauan sistematis. Angka antar-paper tidak boleh disusun sebagai satu leaderboard jika split, perlakuan gambar negatif, scorer, atau rentang IoU berbeda.
-
-| Penelitian | Ringkasan yang dilaporkan | Catatan perbandingan |
-|---|---|---|
-| Pemenang RSNA 2018; Pan dkk., *AJR* 2019 | Solusi pemenang merupakan ensemble yang dievaluasi pada test kompetisi. | Berguna sebagai konteks kompetisi, bukan baseline same-split untuk eksperimen lokal. |
-| Yao dkk., *Computational and Mathematical Methods in Medicine* 2021 | Faster R-CNN, DeepConv-DilatedNet, FPN, anchor K-means++, Soft-NMS; laporan menyebut citra tanpa box dibuang saat preprocessing. | Melaporkan 39,23% mAP, tetapi tidak sebanding langsung dengan evaluasi yang mempertahankan citra negatif. |
-| Wu dkk., *Scientific Reports* 2024 | Detector anchor-free dengan ResNet-50, feature pyramid, two-branch head dan focal loss; paper menyebut satu RTX 2080 Ti dan batch size 1. | Melaporkan AP 51,5 dalam protokol mereka. Split dan definisi AP perlu dicocokkan sebelum dibandingkan. |
-| Wu dkk., CGF-DETR, preprint arXiv 2025 | RT-DETR-L dengan modul XFA, SPGA, GCFC3; 1024 piksel, 72 epoch, RTX 4090. | Melaporkan AP@0,50 82,2 dan COCO AP@0,50:0,95 50,4. Rentang IoU bukan metrik RSNA dan ID split tidak dijelaskan rinci; anggap petunjuk, bukan bukti SOTA apple-to-apple. |
-
-Paper MaCo 2024, misalnya, melaporkan partition deteksi 3.584/1.210/1.218 kasus; paper lain memakai semua gambar namun membuang kasus tanpa box. Variasi ini menunjukkan mengapa split dan scorer harus dijelaskan. Dalam penelusuran awal ini belum ditemukan hasil Swin di RSNA yang split dan scorernya cukup rinci untuk dimasukkan sebagai angka pembanding; ini bukan klaim bahwa paper seperti itu tidak ada.
-
-## Saran Untuk Skripsi
-
-- Jangan langsung mengganti topik hanya karena SSL belum mengungguli baseline. Perbaiki scorer, pastikan checkpoint benar-benar termuat, tetapkan split, lalu ulangi perbandingan yang terkontrol.
-- Judul yang netral lebih aman daripada judul yang menjanjikan SSL pasti meningkatkan skor. Contoh: **“Evaluasi Dampak Continual Self-Supervised Pretraining pada RF-DETR untuk Deteksi Opasitas Paru pada Berbagai Fraksi Data RSNA.”** Bicarakan perubahan judul dengan kedua dosen pembimbing.
-- Sebelum memodifikasi arsitektur, audit resize/normalisasi gambar, konversi box `x,y,width,height` ke COCO `xywh`, penanganan citra negatif, dan daftar bobot yang dimuat.
-- Setelah hasil baseline dapat dipercaya, uji satu ide per eksperimen: misalnya resolusi lebih tinggi dengan anggaran komputasi yang sama, augmentasi yang sesuai CXR, atau objective tambahan klasifikasi pneumonia. Jangan mengubah banyak komponen sekaligus karena penyebab skor berubah menjadi tidak jelas.
-- Hasil negatif tetap bisa menjawab pertanyaan penelitian. Tidak ada kode atau metode yang dapat menjamin publikasi Q1; kontribusinya harus ditopang desain eksperimen, evaluasi, dan analisis yang kuat.
-
-## Referensi
-
-- [Dokumentasi RF-DETR: multi-GPU](../docs/rf-detr/learn/train/advanced.md)
-- [Dokumentasi RF-DETR: format dataset COCO](../docs/rf-detr/learn/train/dataset-formats.md)
-- [Dokumentasi instalasi RF-DETR](../docs/rf-detr/learn/install.md)
-- [Definisi metrik kompetisi RSNA](https://www.kaggle.com/c/rsna-pneumonia-detection-challenge/overview)
-- [Klarifikasi host RSNA untuk citra tanpa ground truth](https://www.kaggle.com/competitions/rsna-pneumonia-detection-challenge/discussion/64341)
-- [Kartu data RSNA](https://atlas.rsna.org/cards/74777c92-9b0b-4f06-a788-71a8a12c4e93)
-- [Pan dkk., “Tackling the Radiological Society of North America Pneumonia Detection Challenge,” *AJR*, 2019, DOI 10.2214/AJR.19.21512](https://doi.org/10.2214/AJR.19.21512)
-- [Kode solusi peringkat pertama Pan dan Cadrin](https://github.com/i-pan/kaggle-rsna18)
-- [Yao dkk., “Pneumonia Detection Using an Improved Algorithm Based on Faster R-CNN,” 2021, DOI 10.1155/2021/8854892](https://doi.org/10.1155/2021/8854892)
-- [Wu dkk., “Pneumonia detection based on RSNA dataset and anchor-free deep learning detector,” *Scientific Reports*, 2024, DOI 10.1038/s41598-024-52156-7](https://doi.org/10.1038/s41598-024-52156-7)
-- [Wu dkk., “CGF-DETR: Cross-Gated Fusion DETR for Enhanced Pneumonia Detection in Chest X-rays,” arXiv:2511.01730, 2025](https://arxiv.org/abs/2511.01730)
-- [MaCo, *Nature Communications*, 2024, DOI 10.1038/s41467-024-51749-0](https://www.nature.com/articles/s41467-024-51749-0)
+Jika dependency `Pillow` atau `numpy` tidak tersedia di lokal, jangan instalasi otomatis; smoke test yang memerlukan RF-DETR tetap dilakukan di Kaggle.

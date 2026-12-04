@@ -101,6 +101,28 @@ class PrepareDatasetTest(unittest.TestCase):
         second_valid_names = sorted(image["file_name"] for image in second_valid["images"])
         self.assertEqual(first_valid_names, second_valid_names)
 
+    def test_train_fractions_are_reproducible_and_nested(self) -> None:
+        records = {
+            f"image-{index:03d}": {"target": int(index >= 40), "boxes": []}
+            for index in range(100)
+        }
+        train_ids = list(records)
+        subsets = {
+            fraction: set(
+                prepare_dataset.select_train_fraction(train_ids, records, fraction, 42)[0]
+            )
+            for fraction in (0.25, 0.5, 0.75, 1.0)
+        }
+        self.assertTrue(subsets[0.25] < subsets[0.5])
+        self.assertTrue(subsets[0.5] < subsets[0.75])
+        self.assertTrue(subsets[0.75] < subsets[1.0])
+        self.assertEqual(len(subsets[0.25]), 25)
+        self.assertEqual(len(subsets[0.5]), 50)
+        self.assertEqual(len(subsets[0.75]), 75)
+        self.assertEqual(len(subsets[1.0]), 100)
+        repeated, _ = prepare_dataset.select_train_fraction(train_ids, records, 0.5, 42)
+        self.assertEqual(subsets[0.5], set(repeated))
+
 
 if __name__ == "__main__":
     unittest.main()

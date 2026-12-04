@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -25,6 +26,16 @@ DEFAULT_IMAGES = Path(
 SPLITS = ("train", "valid", "test")
 RATIOS = (0.8, 0.1, 0.1)
 MANIFEST_FIELDS = ("image_id", "target", "split", "group_id", "split_seed")
+SUBSET_FIELDS = ("image_id", "target", "rank_within_class", "selected", "fraction", "seed")
+TRAIN_FRACTIONS = (0.25, 0.50, 0.75, 1.0)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _target(value: str, line_number: int) -> int:
@@ -265,6 +276,65 @@ def stratified_cap(
     return sorted(selected)
 
 
+def rank_train_images(
+    image_ids: list[str], records: dict[str, dict[str, Any]], seed: int
+) -> dict[str, int]:
+    """Assign a deterministic, class-stratified order used by every fraction."""
+    ranks: dict[str, int] = {}
+    for target in (0, 1):
+        candidates = sorted(
+            image_id for image_id in image_ids if records[image_id]["target"] == target
+        )
+        random.Random(seed + target).shuffle(candidates)
+        ranks.update({image_id: rank for rank, image_id in enumerate(candidates, start=1)})
+    return ranks
+
+
+def select_train_fraction(
+    image_ids: list[str], records: dict[str, dict[str, Any]], fraction: float, seed: int
+) -> tuple[list[str], dict[str, int]]:
+    if not 0 < fraction <= 1:
+        raise ValueError("--train-fraction must be greater than 0 and at most 1")
+    ranks = rank_train_images(image_ids, records, seed)
+    counts = {
+        target: sum(records[image_id]["target"] == target for image_id in image_ids)
+        for target in (0, 1)
+    }
+    selected = [
+        image_id
+        for image_id in image_ids
+        if ranks[image_id] <= max(1, math.floor(counts[records[image_id]["target"]] * fraction))
+    ]
+    return sorted(selected), ranks
+
+
+def save_subset_manifest(
+    path: Path,
+    image_ids: list[str],
+    records: dict[str, dict[str, Any]],
+    ranks: dict[str, int],
+    selected_ids: list[str],
+    fraction: float,
+    seed: int,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    selected = set(selected_ids)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=SUBSET_FIELDS)
+        writer.writeheader()
+        for image_id in sorted(image_ids):
+            writer.writerow(
+                {
+                    "image_id": image_id,
+                    "target": records[image_id]["target"],
+                    "rank_within_class": ranks[image_id],
+                    "selected": image_id in selected,
+                    "fraction": fraction,
+                    "seed": seed,
+                }
+            )
+
+
 def read_image_size(path: Path) -> tuple[int, int]:
     try:
         from PIL import Image
@@ -374,6 +444,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-valid-images", type=int)
     parser.add_argument("--max-test-images", type=int)
     parser.add_argument(
+        "--train-fraction",
+        type=float,
+        default=1.0,
+        choices=TRAIN_FRACTIONS,
+        help="Nested fraction of the fixed train split to export (e.g. 0.25, 0.5, 0.75, 1.0)",
+    )
+    parser.add_argument(
         "--copy-images",
         action="store_true",
         help="Copy instead of symlinking source images",
@@ -420,14 +497,31 @@ def main() -> int:
         "source_labels_csv": str(args.labels_csv),
         "source_images_dir": str(args.images_dir),
         "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "labels_csv_sha256": sha256_file(args.labels_csv),
         "manifest_created_this_run": created_manifest,
         "split_seed": args.seed if created_manifest else "read from manifest",
         "split_strategy": "stratified_group" if args.group_map_csv else "stratified_image_id",
+        "train_fraction": args.train_fraction,
+        "fraction_seed": args.seed,
         "exported_splits": {},
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for split in args.splits:
         ids = [image_id for image_id, assigned in split_by_image.items() if assigned == split]
+        if split == "train":
+            ids, ranks = select_train_fraction(ids, records, args.train_fraction, args.seed)
+            subset_manifest = args.output_dir / "train_fraction_manifest.csv"
+            save_subset_manifest(
+                subset_manifest,
+                [image_id for image_id, assigned in split_by_image.items() if assigned == "train"],
+                records,
+                ranks,
+                ids,
+                args.train_fraction,
+                args.seed,
+            )
+            summary["train_fraction_manifest"] = str(subset_manifest)
         cap_seed = args.seed + SPLITS.index(split) * 1009
         ids = stratified_cap(ids, records, cap_by_split[split], cap_seed)
         split_summary = export_split(
@@ -442,8 +536,17 @@ def main() -> int:
             flush=True,
         )
 
+    summary["train_fraction_manifest_sha256"] = (
+        sha256_file(args.output_dir / "train_fraction_manifest.csv")
+        if "train" in args.splits
+        else None
+    )
+    summary["manifest_split_counts"] = {
+        split: sum(value == split for value in split_by_image.values()) for split in SPLITS
+    }
     with (args.output_dir / "dataset_summary.json").open("w", encoding="utf-8") as stream:
-        json.dump(summary, stream, indent=2)
+        json.dump(summary, stream, indent=2, sort_keys=True)
+        stream.write("\n")
     print(f"COCO dataset: {args.output_dir}", flush=True)
     print(f"Split manifest: {manifest_path}", flush=True)
     return 0
