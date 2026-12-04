@@ -1,6 +1,6 @@
 # Pipeline RF-DETR untuk RSNA Pneumonia
 
-Dokumen ini khusus untuk pipeline baru di `new_train/`. Pipeline lama di `src/` dan `scripts/` tidak diubah. Implementasi baru ada di `new_train/src/`, sedangkan file di tingkat atas `new_train/` dipertahankan sebagai entry point kompatibel untuk smoke test dan notebook yang sudah ada.
+Dokumen ini khusus untuk pipeline baru. Pipeline lama di `src/`, `configs/`, dan `scripts/` tetap dipertahankan. Kode sumber penelitian berada langsung di `new_train/`, konfigurasi di `configs/rfdetr_research.yaml`, dan launcher Kaggle di `scripts/run_new_train.sh`. Helper Python `new_train/run_notebook.py` menangani progress interaktif dan log.
 
 ## 1. Rancangan Penelitian
 
@@ -81,7 +81,7 @@ Jika pemeriksaan gagal, cocokkan dulu versi RF-DETR dengan environment notebook 
 
 ### Sel 3: Forge dan direktori kerja
 
-Jalankan jika logging Forge diaktifkan pada `new_train/configs/kaggle.toml`:
+Jalankan jika logging Forge diaktifkan (`logging.wandb: true`) pada `configs/rfdetr_research.yaml`:
 
 ```python
 import os
@@ -94,11 +94,15 @@ os.environ["WANDB_API_KEY"] = UserSecretsClient().get_secret("WANDB_API_KEY")
 !mkdir -p /kaggle/working/research/runs /kaggle/working/research/evaluations /kaggle/working/research/visualizations /kaggle/working/research/logs /kaggle/working/research/manifests /kaggle/working/rsna_coco
 ```
 
-Jika tidak memakai Forge, ubah `wandb = false` pada TOML atau tambahkan `--no-wandb` ke argumen runner di Sel 7.
+Jika tidak memakai Forge, ubah `logging.wandb` menjadi `false` pada YAML atau tambahkan `--no-wandb` ke launcher.
 
 ### Sel 4: Pulihkan output dari Save Version sebelumnya
 
-Save Version baru berjalan di session terpisah. Lampirkan output notebook versi sebelumnya lewat **Add Input → Notebook Output**. Cari file dan direktori hasilnya:
+Untuk Save Version pertama pada eksperimen/notebook yang benar-benar baru, lewati sel ini jika belum ada output lama yang dibutuhkan. Jalankan sel ini pada Save Version berikutnya untuk melanjutkan run, memakai manifest yang sama, atau membawa checkpoint dan hasil sebelumnya.
+
+Kaggle memulai Save Version baru dalam session terpisah. Dalam rangkaian penelitian, praktik terbaik adalah memulihkan output terakhir yang kumulatif setiap kali membuat Save Version berikutnya, termasuk ketika beralih dari baseline ke SSL/supervised atau ke fraksi baru. Ini membawa manifest, checkpoint, evaluasi, dan log lama ke sesi baru. Jika Anda tidak memulihkannya, sesi baru tidak otomatis memiliki artefak dari Save Version sebelumnya.
+
+Lampirkan output notebook versi sebelumnya lewat **Add Input → Notebook Output**. Cari file dan direktori hasilnya:
 
 ```bash
 !find /kaggle/input -name last.ckpt -o -name progress.json -o -name rsna_split_manifest.csv
@@ -155,7 +159,7 @@ Jika sel terhenti, penyebab pastinya tidak bisa disimpulkan tanpa traceback/log 
 
 ### Sel 6: Smoke test DDP (opsional)
 
-Smoke test memeriksa import, forward/backward, validasi, checkpoint, dan dua rank. Hasilnya bukan hasil penelitian. Gunakan dataset/manifest smoke yang terpisah dan tetap pakai command lama yang sudah berhasil:
+Smoke test memeriksa import, forward/backward, validasi, checkpoint, dan dua rank. Hasilnya bukan hasil penelitian. Gunakan dataset/manifest smoke yang terpisah. Tiap smoke test baru harus memakai `--output-dir` dan file log baru; jangan menggunakan ulang direktori yang pernah menyimpan run dengan config atau source code berbeda. Contoh ini membuat suffix unik otomatis:
 
 ```bash
 %%bash
@@ -164,6 +168,10 @@ REPO=/kaggle/working/ssl-rfdetr-pneumonia
 LABELS=/kaggle/input/NAMA_DATASET/stage_2_train_labels.csv
 IMAGES=/kaggle/input/NAMA_DATASET/stage_2_train_images_png
 SMOKE_DATA=/kaggle/working/rsna_coco_smoke
+SMOKE_ID=$(date -u +%Y%m%dT%H%M%S)
+SMOKE_RUN="/kaggle/working/research/runs/smoke/ddp2-seed42-$SMOKE_ID"
+SMOKE_LOG="/kaggle/working/research/logs/smoke-ddp2-seed42-$SMOKE_ID.log"
+cd "$REPO"
 
 python -u "$REPO/new_train/prepare_dataset.py" \
   --labels-csv "$LABELS" --images-dir "$IMAGES" \
@@ -173,58 +181,44 @@ python -u "$REPO/new_train/prepare_dataset.py" \
   --max-train-images 128 --max-valid-images 64 --max-test-images 64
 
 PYTHONUNBUFFERED=1 torchrun --standalone --nnodes=1 --nproc_per_node=2 \
-  "$REPO/new_train/train.py" \
+  --module new_train.train \
   --mode baseline --dataset-dir "$SMOKE_DATA" \
-  --output-dir /kaggle/working/research/runs/smoke/ddp2-seed42 \
+  --output-dir "$SMOKE_RUN" \
   --fraction 1.0 --epochs 2 --session-epochs 2 --session-minutes 60 \
   --batch-size 2 --grad-accum-steps 1 --resolution 512 \
   --num-workers 2 --seed 42 --no-wandb \
-  2>&1 | tee /kaggle/working/research/logs/smoke-ddp2-seed42.log
+  2>&1 | tee "$SMOKE_LOG"
 ```
 
-Perintah langsung di atas tetap didukung oleh wrapper kompatibilitas. Untuk training riset, gunakan runner config di Sel 7 supaya progres dapat dipantau dan pengaturan berulang tidak perlu diketik ulang.
+Perintah langsung di atas menjalankan modul training yang sama dengan launcher riset. Untuk training riset, gunakan launcher di Sel 7 supaya progres dapat dipantau dan pengaturan berulang tidak perlu diketik ulang. Untuk melanjutkan smoke yang sama, pulihkan output lengkap dan gunakan semua argumen serta commit kode yang sama. Untuk mengulangnya dari awal, gunakan suffix baru; tidak perlu menghapus folder lama.
 
 ### Sel 7: Training satu mode dan satu fraksi
 
-Pengaturan yang sering diubah (epoch, batch size, accumulation, resolusi, workers, seed, jumlah proses, W&B) berada di `new_train/configs/kaggle.toml`. `MODE` dan `FRACTION` tetap ditulis manual di notebook. Path dataset dan checkpoint juga diisi di notebook agar tidak perlu membuat banyak config.
+Pengaturan yang sering diubah (epoch, batch size, accumulation, resolusi, workers, seed, jumlah proses, W&B) berada di `configs/rfdetr_research.yaml`. `MODE` dan `FRACTION` tetap diberikan saat menjalankan script. Path dataset dan checkpoint juga diisi saat run.
 
-Contoh baseline 25%:
+Contoh baseline 25% di sel notebook `%%bash`:
 
-```python
-from pathlib import Path
-import subprocess
-import sys
+```bash
+%%bash
+set -euo pipefail
+REPO=/kaggle/working/ssl-rfdetr-pneumonia
+cd "$REPO"
+MODE=baseline                  # baseline | ssl | supervised
+FRACTION=0.25                  # 0.25 | 0.50 | 0.75 | 1.00
+PCT=$(python3 -c "print(int(float('$FRACTION') * 100))")
+DATA="/kaggle/working/rsna_coco/frac$(printf '%03d' "$PCT")"
+EXTRA_ARGS=()
 
-REPO = Path("/kaggle/working/ssl-rfdetr-pneumonia")
-MODE = "baseline"             # baseline | ssl | supervised
-FRACTION = 0.25               # 0.25 | 0.50 | 0.75 | 1.00
-PCT = int(FRACTION * 100)
-DATA = Path(f"/kaggle/working/rsna_coco/frac{PCT:03d}")
-SSL_CHECKPOINT = Path("/kaggle/input/NAMA_DATASET_SSL/backbone_epoch_100.pth")
-SUPERVISED_CHECKPOINT = None  # isi hanya bila bobot timm tidak bisa diunduh
-NO_WANDB = False
+if [[ "$MODE" == "ssl" ]]; then
+  EXTRA_ARGS+=(--ssl-checkpoint "/kaggle/input/NAMA_DATASET_SSL/backbone_epoch_100.pth")
+fi
+# Bila bobot timm tidak dapat diunduh, untuk mode supervised tambahkan:
+# EXTRA_ARGS+=(--supervised-checkpoint "/kaggle/input/NAMA_DATASET/model.pth")
 
-command = [
-    sys.executable, "-u", str(REPO / "new_train/scripts/run_notebook.py"),
-    "--config", str(REPO / "new_train/configs/kaggle.toml"),
-    "--mode", MODE, "--fraction", str(FRACTION),
-    "--dataset-dir", str(DATA),
-    "--output-root", "/kaggle/working/research/runs",
-    "--log-dir", "/kaggle/working/research/logs",
-]
-if MODE == "ssl":
-    command += ["--ssl-checkpoint", str(SSL_CHECKPOINT)]
-if MODE == "supervised" and SUPERVISED_CHECKPOINT is not None:
-    command += ["--supervised-checkpoint", str(SUPERVISED_CHECKPOINT)]
-if NO_WANDB:
-    command.append("--no-wandb")
-
-result = subprocess.run(command, check=False)
-if result.returncode != 0:
-    raise RuntimeError(f"Training berhenti dengan exit code {result.returncode}")
+bash scripts/run_new_train.sh "$MODE" "$FRACTION" "$DATA" "${EXTRA_ARGS[@]}"
 ```
 
-Runner membuat pseudo-terminal untuk `torchrun`, meneruskan progress bar secara berkala ke output sel dan menyimpan log ke file. Hasil run berada di:
+Launcher membaca konfigurasi YAML, menjalankan helper progress, meneruskan progress bar ke output sel, dan menyimpan log. `MODE` serta `FRACTION` cukup diubah di sel. Hasil run berada di:
 
 ```text
 /kaggle/working/research/runs/frac025/baseline/seed42/
@@ -244,7 +238,7 @@ Semua mode memakai sel runner yang sama. Yang berubah hanya `MODE` dan opsi chec
 
 Flag SSL hanya dipakai saat **training** mode SSL. Runner saat resume tetap meminta path checkpoint itu agar konfigurasi awal konsisten, walaupun state `last.ckpt` sudah memuat model/optimizer dan backbone tidak diinjeksi ulang. Flag tersebut tidak digunakan pada `evaluate.py` untuk checkpoint RF-DETR hasil fine-tuning.
 
-Nilai default sesi ada di TOML: total 100 epoch, paling banyak 40 epoch per sesi, batas lunak 600 menit, batch 2 per GPU, accumulation 4, resolusi 512, workers 2. Training meminta berhenti rapi pada boundary checkpoint tiap 2 epoch. Jika batas sesi tercapai, pulihkan output versi terakhir dan jalankan sel yang sama lagi. Jangan ubah seed atau path output saat melanjutkan.
+Nilai default sesi ada di YAML: total 100 epoch, paling banyak 40 epoch per sesi, batas lunak 600 menit, batch 2 per GPU, accumulation 4, resolusi 512, workers 2. Training meminta berhenti rapi pada boundary checkpoint tiap 2 epoch. Jika batas sesi tercapai, pulihkan output versi terakhir dan jalankan sel yang sama lagi. Jangan ubah seed atau path output saat melanjutkan.
 
 `last.ckpt` adalah state untuk resume; checkpoint `checkpoint_best_total.pth` dipakai evaluasi sesudah eksperimen selesai. `progress.json`, `run_status.json`, `run_config.json`, `metrics.csv`, dan log disimpan untuk audit. Waktu Kaggle per sesi terbatas, jadi 100 epoch dapat membutuhkan beberapa Save Version.
 
@@ -258,7 +252,7 @@ Tiga mode x empat fraksi = 12 konfigurasi untuk satu seed, tetapi **jumlah Save 
 - Untuk setiap fraksi, pastikan baseline, SSL, dan supervised memakai folder dataset fraksi yang sama. Setelah tiga model selesai, jalankan evaluasi validation untuk ketiganya dan kemudian test untuk ketiganya.
 - Tidak perlu melatih ulang model untuk membuat comparison. Pulihkan checkpoint/JSON/CSV hasil sebelumnya ke folder `research/`, lalu jalankan evaluasi atau visualisasi yang masih kurang.
 
-Untuk seed tambahan, ubah `seed` pada TOML, pulihkan dataset yang dibuat dengan manifest tetap, dan gunakan path output baru. Jangan menimpa seed sebelumnya. Untuk hasil statistik, rencanakan beberapa seed dan laporkan variasi antar-run; satu seed belum mengukur ketidakpastian training.
+Untuk seed tambahan, ubah `training.seed` pada YAML, pulihkan dataset yang dibuat dengan manifest tetap, dan gunakan path output baru. Jangan menimpa seed sebelumnya. Untuk hasil statistik, rencanakan beberapa seed dan laporkan variasi antar-run; satu seed belum mengukur ketidakpastian training.
 
 **Penting untuk Save & Run All:** sel notebook setelah sel training juga ikut berjalan. Notebook training sebaiknya berakhir di sel runner; jangan taruh evaluasi test di belakangnya. Satu sesi yang berhenti rapi di epoch 40 belum menyelesaikan model 100 epoch. Jalankan standalone validation dan visualisasi dalam notebook analisis terpisah setelah model-model yang dibandingkan selesai. Jalankan test hanya pada tahap final, setelah keputusan model/checkpoint dikunci. Cara ini mencegah evaluasi tanpa sengaja memakai checkpoint sementara atau hasil test memengaruhi pilihan model.
 
@@ -340,7 +334,7 @@ Per-fraksi comparison baru lengkap jika hasil tiga mode untuk fraksi itu tersedi
 ## 4. Reprodusibilitas dan Kegagalan Sel
 
 - Gunakan input Kaggle dataset/version yang sama, simpan manifest, dan jangan membuat ulang manifest di tengah eksperimen.
-- `seed` default 42 berada di `configs/kaggle.toml`; Python, PyTorch, dan cudnn di-seed/dikonfigurasi deterministic best-effort. Operasi GPU, versi library, driver, atau tipe GPU masih dapat menyebabkan selisih kecil.
+- `seed` default 42 berada di `configs/rfdetr_research.yaml`; Python, PyTorch, dan cudnn di-seed/dikonfigurasi deterministic best-effort. Operasi GPU, versi library, driver, atau tipe GPU masih dapat menyebabkan selisih kecil.
 - Simpan output `run_config.json`, versi RF-DETR/PyTorch, split hash, checkpoint awal, log, dan commit Git. Untuk publikasi, laporkan beberapa seed jika kuota memungkinkan.
 - Jika sel preparation tidak bergerak, lihat output progress terakhir. Jika proses benar-benar berhenti/error, simpan traceback dan 20--30 baris output terakhir; dari tidak adanya output saja penyebabnya tidak dapat dipastikan. Versi baru menulis progress per tahap dan melakukan flush supaya cell tidak tampak diam terlalu lama.
 - Sebelum meninggalkan Save Version, pastikan run berakhir dengan exit code 0 atau berhenti rapi di batas sesi, dan output yang dibutuhkan terlihat pada tab Output notebook. Status draft/interaktif saja tidak sama dengan output Save Version yang berhasil tersimpan.

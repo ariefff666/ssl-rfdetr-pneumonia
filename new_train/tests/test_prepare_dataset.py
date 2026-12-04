@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-prepare_dataset = importlib.import_module("prepare_dataset")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+prepare_dataset = importlib.import_module("new_train.prepare_dataset")
 
 
 class PrepareDatasetTest(unittest.TestCase):

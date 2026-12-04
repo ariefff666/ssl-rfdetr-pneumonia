@@ -28,7 +28,9 @@ ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=PIPELINE_ROOT / "configs/kaggle.toml")
+    parser.add_argument(
+        "--config", type=Path, default=PIPELINE_ROOT / "configs/rfdetr_research.yaml"
+    )
     parser.add_argument("--mode", choices=("baseline", "ssl", "supervised"), required=True)
     parser.add_argument("--fraction", type=float, choices=FRACTIONS, required=True)
     parser.add_argument("--dataset-dir", type=Path, required=True)
@@ -42,11 +44,13 @@ def parse_args() -> argparse.Namespace:
 
 def load_config(path: Path) -> dict[str, Any]:
     try:
-        import tomllib
+        import yaml
     except ImportError as exc:
-        raise RuntimeError("Python 3.11+ is required to read the TOML config") from exc
-    with path.open("rb") as stream:
-        config = tomllib.load(stream)
+        raise RuntimeError("PyYAML is required to read the research YAML config") from exc
+    with path.open("r", encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if not isinstance(config, dict):
+        raise ValueError(f"Config {path} must contain a YAML mapping")
     required = {
         "distributed": ("processes", "omp_threads"),
         "training": (
@@ -56,7 +60,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "logging": ("wandb", "project", "entity"),
     }
     for section, keys in required.items():
-        if section not in config or any(key not in config[section] for key in keys):
+        values = config.get(section)
+        if not isinstance(values, dict) or any(key not in values for key in keys):
             raise ValueError(f"Config {path} is missing values in [{section}]")
     if config["distributed"]["processes"] < 1:
         raise ValueError("[distributed].processes must be at least 1")
@@ -73,7 +78,7 @@ def build_command(args: argparse.Namespace, config: dict[str, Any]) -> list[str]
         sys.executable, "-u", "-m", "torch.distributed.run",
         "--standalone", "--nnodes=1",
         f"--nproc_per_node={distributed['processes']}",
-        "--module", "src.train",
+        "--module", "new_train.train",
         "--mode", args.mode,
         "--dataset-dir", str(args.dataset_dir.resolve()),
         "--output-dir", str(

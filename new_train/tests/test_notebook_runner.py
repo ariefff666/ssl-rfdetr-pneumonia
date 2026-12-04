@@ -7,8 +7,8 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-runner = importlib.import_module("scripts.run_notebook")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+runner = importlib.import_module("new_train.run_notebook")
 
 
 class NotebookRunnerTest(unittest.TestCase):
@@ -24,7 +24,7 @@ class NotebookRunnerTest(unittest.TestCase):
         self.assertEqual(pending, bytearray(b"progress 2\r"))
 
     def test_default_config_builds_two_gpu_baseline_command(self) -> None:
-        config = runner.load_config(runner.PIPELINE_ROOT / "configs/kaggle.toml")
+        config = runner.load_config(runner.PIPELINE_ROOT / "configs/rfdetr_research.yaml")
         args = Namespace(
             mode="baseline", fraction=0.25, dataset_dir=Path("/tmp/data"),
             output_root=Path("/tmp/runs"), ssl_checkpoint=None,
@@ -33,7 +33,7 @@ class NotebookRunnerTest(unittest.TestCase):
         command = runner.build_command(args, config)
         self.assertIn("--nproc_per_node=2", command)
         self.assertIn("--module", command)
-        self.assertIn("src.train", command)
+        self.assertIn("new_train.train", command)
         self.assertIn("--fraction", command)
         self.assertIn("--no-wandb", command)
         self.assertEqual(
@@ -42,7 +42,7 @@ class NotebookRunnerTest(unittest.TestCase):
         )
 
     def test_ssl_requires_existing_checkpoint(self) -> None:
-        config = runner.load_config(runner.PIPELINE_ROOT / "configs/kaggle.toml")
+        config = runner.load_config(runner.PIPELINE_ROOT / "configs/rfdetr_research.yaml")
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "backbone.pth"
             checkpoint.touch()

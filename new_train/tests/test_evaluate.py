@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
-evaluate = importlib.import_module("evaluate")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
+evaluate = importlib.import_module("new_train.evaluate")
 
 
 class EvaluateTest(unittest.TestCase):

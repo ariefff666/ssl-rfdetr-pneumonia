@@ -1,0 +1,21 @@
+# Konfigurasi pipeline penelitian RF-DETR untuk dataset RSNA.
+# Mode dan fraksi dipilih saat menjalankan scripts/run_new_train.sh.
+
+distributed:
+  processes: 2
+  omp_threads: 1
+
+training:
+  epochs: 100
+  session_epochs: 40
+  session_minutes: 600
+  batch_size: 2
+  grad_accum_steps: 4
+  resolution: 512
+  num_workers: 2
+  seed: 42
+
+logging:
+  wandb: true
+  project: rfdetr-rsna-research
+  entity: ""
