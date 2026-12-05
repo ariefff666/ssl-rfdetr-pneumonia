@@ -478,7 +478,6 @@ def build_rsna_eval_callback(
             self._gt_by_image: dict[int, list[list[float]]] = {}
             self._local_preds: dict[int, list[list[float]]] = {}
             self._best_rsna_official: float = -1.0
-            self._gloo_group: Any = None
 
         def _should_eval_epoch(self, trainer: pl.Trainer) -> bool:
             if trainer.sanity_checking:
@@ -491,13 +490,6 @@ def build_rsna_eval_callback(
 
         def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._image_ids, self._gt_by_image, _ = load_coco_ground_truth(self.dataset_dir, "valid")
-            # Use a dedicated CPU gloo process group for Python-object gather/broadcast so
-            # RSNA metrics never contend with NCCL GPU gradient streams on Kaggle T4 x2.
-            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                try:
-                    self._gloo_group = dist.new_group(backend="gloo")
-                except Exception:
-                    self._gloo_group = None
 
         def on_validation_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._local_preds.clear()
@@ -585,11 +577,11 @@ def build_rsna_eval_callback(
                 return
 
             is_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
-            metrics_payload: list[dict[str, Any] | None] = [None]
+            payload: dict[str, Any] | None = None
 
             if is_dist:
                 gathered: list[dict[int, list[list[float]]] | None] = [None] * dist.get_world_size()
-                dist.all_gather_object(gathered, self._local_preds, group=self._gloo_group)
+                dist.all_gather_object(gathered, self._local_preds)
                 if trainer.is_global_zero:
                     merged: dict[int, list[list[float]]] = {}
                     for shard in gathered:
@@ -598,16 +590,12 @@ def build_rsna_eval_callback(
                                 # Deduplicate DistributedSampler padding replicas
                                 if iid not in merged:
                                     merged[iid] = pboxes
-                    metrics_payload[0] = self._compute_payload(merged)
-                # Broadcast tiny scalar dict over CPU gloo group so every rank logs identical values
-                # without touching NCCL GPU streams.
-                dist.broadcast_object_list(metrics_payload, src=0, group=self._gloo_group)
+                    payload = self._compute_payload(merged)
             else:
-                metrics_payload[0] = self._compute_payload(self._local_preds)
+                payload = self._compute_payload(self._local_preds)
 
             self._local_preds.clear()
-            payload = metrics_payload[0]
-            if not payload:
+            if not trainer.is_global_zero or not payload:
                 return
 
             log_scalars = payload["log_scalars"]
@@ -622,19 +610,19 @@ def build_rsna_eval_callback(
                     prog_bar=(key == "val/rsna_mAP_official"),
                     logger=True,
                     sync_dist=False,
+                    rank_zero_only=True,
                 )
 
-            if trainer.is_global_zero:
-                best_off = payload["best_official"]
-                best_pos = payload["best_pos"]
-                if best_off["rsna_score_official"] > self._best_rsna_official:
-                    self._best_rsna_official = float(best_off["rsna_score_official"])
-                print_rsna_epoch_table(
-                    epoch_display=int(trainer.current_epoch) + 1,
-                    max_epochs=trainer.max_epochs if isinstance(trainer.max_epochs, int) else None,
-                    best_official=best_off,
-                    best_pos=best_pos,
-                )
+            best_off = payload["best_official"]
+            best_pos = payload["best_pos"]
+            if best_off["rsna_score_official"] > self._best_rsna_official:
+                self._best_rsna_official = float(best_off["rsna_score_official"])
+            print_rsna_epoch_table(
+                epoch_display=int(trainer.current_epoch) + 1,
+                max_epochs=trainer.max_epochs if isinstance(trainer.max_epochs, int) else None,
+                best_official=best_off,
+                best_pos=best_pos,
+            )
 
         def _compute_payload(self, pred_by_image: dict[int, list[list[float]]]) -> dict[str, Any]:
             sweep = sweep_rsna_thresholds(

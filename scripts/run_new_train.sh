@@ -1,41 +1,114 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# run_new_train.sh — Launcher modular & fleksibel untuk pipeline new_train (Kaggle T4 x2 DDP)
+# run_new_train.sh — Launcher modular & fleksibel untuk pipeline new_train (Kaggle)
 #
-# Fitur utama:
-#   - 3 mode backbone: baseline | ssl | supervised (atau 'all' untuk ketiganya berurutan)
-#   - Evaluasi resmi RSNA (IoU 0.40:0.05:0.75) per-epoch tepat di bawah tabel Val (ema)
-#     (dapat dinyalakan/dimatikan lewat --rsna-eval / --no-rsna-eval)
-#   - Evaluasi standalone RSNA + COCO (--eval-only / --eval-all-modes / --run-test)
-#   - Perbandingan & visualisasi akhir + uji statistik (--viz-only / --skip-viz)
-#   - Proteksi batas sesi 12 jam Kaggle + resume lintas Save Version (--resume, --restore-from)
-#   - Default data NATURAL; opsi --balanced tersedia untuk eksperimen 1:1 train terpisah
+# ALUR 4 FASE OTOMATIS (jika tidak memakai --eval-only / --viz-only / --skip-*):
+#   Phase 0 (opsional) : --restore-from menyalin manifest/checkpoint/eval dari Output Kaggle lama
+#   Phase 1 (Data)     : Menyiapkan RSNA COCO 80/10/10 konstan (default: distribusi NATURAL)
+#   Phase 2 (Train)    : Training RF-DETR Small + evaluasi COCO & RSNA resmi setiap epoch
+#   Phase 3 (Eval)     : Evaluasi standalone RSNA resmi + COCO di `valid` (+ `test` jika --run-test)
+#   Phase 4 (Viz)      : Grafik training, perbandingan mode, kurva per-IoU, error profile,
+#                        deteksi TP/FP/FN, uji statistik (Wilcoxon/McNemar/Bootstrap), tabel CSV/MD
 #
-# Contoh pemakaian di Kaggle Notebook:
-#   # 1. Smoke test cepat 2 GPU (verifikasi DDP + RSNA callback)
-#   bash scripts/run_new_train.sh --smoke
-#   bash scripts/run_new_train.sh --smoke-fullval
+# ==============================================================================
+# DAFTAR LENGKAP FLAG & FUNGSINYA
+# ==============================================================================
 #
-#   # 2. Training 1 mode saja (aman untuk batas sesi 12 jam Kaggle)
-#   bash scripts/run_new_train.sh 0.25 --mode baseline
-#   bash scripts/run_new_train.sh 0.25 --mode ssl
-#   bash scripts/run_new_train.sh 0.25 --mode supervised
-#   bash scripts/run_new_train.sh 0.25 --mode all            # 3 mode berurutan (cocok untuk 25% / epoch kecil)
+# [A] FRAKSI DATA & MODE EKSPERIMEN
+#   <FRACTION> (argumen pertama, default: 1.0)
+#       Fraksi data train bertingkat: 0.25 | 0.5 | 0.75 | 1.0 (valid & test selalu 100% tetap).
+#   --mode <baseline|ssl|supervised|all|none>
+#       Pilih backbone yang dilatih:
+#         baseline   = RF-DETR Small bawaan (DINOv2 natural)
+#         ssl        = Continual SSL backbone CXR Patch-16 (backbone_epoch_100.pth)
+#         supervised = ViT-S/16 supervised ImageNet (timm)
+#         all        = Jalankan baseline -> ssl -> supervised berurutan
+#         none       = Tidak melatih mode apa pun (dipakai otomatis saat --viz-only)
+#       Alias cepat: --baseline-only | --ssl-only | --supervised-only | --all-modes
+#   --smoke / --smoke-fullval
+#       Uji cepat 2 epoch (128 train; --smoke pakai 64 valid, --smoke-fullval pakai semua 2.668 valid).
+#   --balanced
+#       Opsional: seimbangkan split TRAIN 1:1 pos:neg (valid & test tetap natural).
+#       Disimpan di folder terpisah (`_bal`) agar tidak menimpa eksperimen natural.
+#   --ssl-backbone PATH
+#       Override file bobot SSL (mis. uji ablasi `backbone_epoch_50 (p16).pth`).
+#   --supervised-backbone PATH / --supervised-model-id ID
+#       Override bobot lokal atau nama model timm untuk mode supervised.
 #
-#   # 3. Fraksi 100% (melebihi 12 jam -> bagi 2 sesi dengan --restore-from & --resume)
-#   #    Sesi 1:
-#   bash scripts/run_new_train.sh 1.0 --mode ssl --max-session-minutes 600
-#   #    Sesi 2 (lampirkan output Sesi 1 sebagai Input Kaggle):
-#   bash scripts/run_new_train.sh 1.0 --mode ssl --restore-from /kaggle/input/<output-sesi-1> --resume
+# [B] GPU, HYPERPARAMETER & LOGGING
+#   --single-gpu
+#       Paksa training 1 GPU (`CUDA_VISIBLE_DEVICES=0`, tanpa DDP/NCCL -> 100% bebas deadlock).
+#       Otomatis menyetel `grad_accum_steps=2` agar effective batch size tetap 16 (setara DDP 2 GPU).
+#   --gpu-id <0|1>
+#       Pilih GPU spesifik (otomatis mengaktifkan --single-gpu).
+#   --epochs N / --batch-size N / --grad-accum-steps N / --num-workers N
+#       Override hyperparameter dari configs/rfdetr_research.yaml.
+#   --resolution N / --eval-interval N / --lr-scheduler <cosine|step> / --seed N
+#       Override resolusi (default 512), interval validasi, scheduler LR, dan seed (default 42).
+#   --run-name NAME       : Override nama folder checkpoint & nama run Forge/W&B (mode tunggal).
+#   --config PATH         : Path file YAML config alternatif.
+#   --manifest PATH       : Path file rsna_split_manifest.csv kustom.
+#   --force-prepare       : Paksa rebuild dataset COCO meski folder sudah ada.
+#   --no-wandb            : Matikan Forge / Weights & Biases (pakai CSVLogger lokal saja).
 #
-#   # 4. Evaluasi custom saja (valid + test) atau Visualisasi & Perbandingan akhir saja
-#   bash scripts/run_new_train.sh 0.25 --eval-only --eval-all-modes --run-test
-#   bash scripts/run_new_train.sh 0.25 --viz-only --restore-from /kaggle/input/<output-sebelumnya>
+# [C] EVALUASI RESMI RSNA (PER-EPOCH & STANDALONE)
+#   --rsna-eval / --no-rsna-eval
+#       Nyalakan (default) atau matikan tabel metrik RSNA resmi per-epoch di bawah `Val (ema)`.
+#   --rsna-eval-interval N
+#       Hitung metrik RSNA per-epoch setiap N epoch (default: 1).
+#   --box-resize-factor F
+#       Skala ulang bounding box prediksi saat evaluasi RSNA (default: 1.0; mis. 0.875 untuk eksperimen).
+#   --eval-only
+#       Lewati Phase 2 (training) & Phase 4 (viz); HANYA jalankan Phase 3 (evaluasi standalone).
+#   --eval-all-modes
+#       Saat Phase 3, evaluasi semua mode (baseline, ssl, supervised) yang folder checkpoint-nya ada.
+#   --skip-eval
+#       Lewati Phase 3 (evaluasi standalone) setelah training selesai.
+#   --run-test
+#       Aktifkan evaluasi pada split `test` menggunakan confidence threshold yang DIBEKUKAN dari `valid`
+#       (serta membuat tabel/visualisasi split `test` di Phase 4). Tanpa flag ini, hanya `valid` yang dievaluasi.
 #
-#   # 5. Opsi tambahan
-#   bash scripts/run_new_train.sh 0.25 --mode baseline --single-gpu        # paksa 1 GPU (bebas DDP/NCCL, eff BS tetap 16)
-#   bash scripts/run_new_train.sh 0.25 --mode baseline --no-rsna-eval      # matikan callback RSNA per-epoch
-#   bash scripts/run_new_train.sh 0.25 --mode baseline --balanced          # eksperimen train 1:1 (folder terpisah)
+# [D] VISUALISASI & PERBANDINGAN AKHIR
+#   --viz-only
+#       Lewati Phase 2 (train) & Phase 3 (eval); HANYA jalankan Phase 4 (grafik, tabel, uji statistik).
+#   --skip-viz
+#       Lewati Phase 4 (visualisasi & perbandingan).
+#   --skip-qualitative
+#       Lewati render gambar contoh deteksi X-ray (TP/FP/FN & side-by-side) agar Phase 4 selesai < 5 detik.
+#
+# [E] PROTEKSI SESI 12 JAM KAGGLE, RESUME & RESTORE LINTAS AKUN / SAVE VERSION
+#   --max-session-minutes N
+#       Berhenti bersih setelah N menit (default YAML: 600 menit = 10 jam) & simpan `last.ckpt`
+#       + `run_status.json` sebelum batas 12 jam Kaggle.
+#   --max-session-epochs N
+#       Berhenti bersih setelah N epoch pada sesi ini (mis. 25 atau 30 epoch untuk sesi 1 fraksi 100%).
+#   --resume [PATH] / --resume-ckpt PATH
+#       Lanjutkan training dari `output_dir/last.ckpt` (jika tanpa PATH) atau dari file .ckpt tertentu.
+#       Riwayat `metrics.csv` dan grafik Forge/W&B otomatis tersambung pada run yang sama.
+#   --restore-from PATH
+#       Impor `rsna_split_manifest.csv`, checkpoint, eval JSON, dan visualisasi dari Output Kaggle
+#       sebelumnya (`/kaggle/input/<nama-output>`). Boleh dipakai BERKALI-KALI dalam satu command!
+#   --keep-all-checkpoints
+#       Jangan hapus `checkpoint_{epoch}.ckpt` periodik (hati-hati batas disk 19.5 GiB Kaggle).
+#
+# ==============================================================================
+# CONTOH KOMBINASI PALING SERING DIPAKAI
+# ==============================================================================
+#   1) Train 1 mode + eval valid & test + visualisasi lengkap (paling aman di Kaggle):
+#      bash scripts/run_new_train.sh 0.25 --mode baseline --single-gpu --run-test
+#
+#   2) Fraksi 100% dibagi 2 sesi Kaggle (Sesi 1 stop aman di 10 jam, Sesi 2 resume + eval test):
+#      # Sesi 1:
+#      bash scripts/run_new_train.sh 1.0 --mode ssl --single-gpu --max-session-minutes 600 --skip-eval --skip-viz
+#      # Sesi 2 (attach output Sesi 1 lewat "+ Add Input"):
+#      bash scripts/run_new_train.sh 1.0 --mode ssl --single-gpu --restore-from /kaggle/input/<out-s1> --resume --run-test
+#
+#   3) Gabungkan hasil 3 mode (dari 3 Save Version / lintas akun) untuk evaluasi test + perbandingan akhir:
+#      bash scripts/run_new_train.sh 0.25 --eval-only --eval-all-modes --run-test \
+#          --restore-from /kaggle/input/<out-base> \
+#          --restore-from /kaggle/input/<out-ssl> \
+#          --restore-from /kaggle/input/<out-sup>
+#      bash scripts/run_new_train.sh 0.25 --viz-only --run-test
 # ==============================================================================
 
 set -euo pipefail
@@ -258,7 +331,7 @@ while [[ $# -gt 0 ]]; do
             FORCE_PREPARE=1
             ;;
         -h|--help)
-            sed -n '2,42p' "${BASH_SOURCE[0]}"
+            sed -n '2,112p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)

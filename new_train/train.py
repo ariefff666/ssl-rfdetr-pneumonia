@@ -330,9 +330,7 @@ def build_train_kwargs(
         "strategy": "ddp" if distributed else "auto",
         "train_log_sync_dist": distributed,
         "pin_memory": True,
-        # Avoid persistent_workers under DDP: on Kaggle's limited /dev/shm, keeping workers alive
-        # across the validation -> next-epoch boundary is a common source of epoch-1 stalls.
-        "persistent_workers": (num_workers > 0) and (not distributed),
+        "persistent_workers": num_workers > 0,
     }
 
     if resume_ckpt is not None:
@@ -381,9 +379,12 @@ def build_session_guard_callback(
     keep_all_checkpoints: bool = False,
     wandb_run_id: str | None = None,
 ) -> Any:
-    """Build a DDP-safe callback enforcing Kaggle 12h session caps and disk cleanup."""
+    """Build a zero-collective callback enforcing Kaggle 12h session caps and disk cleanup.
+
+    Intentionally avoids any ``torch.distributed`` / NCCL / Gloo collective calls in
+    ``on_train_epoch_end`` so it can never cause a DDP epoch-boundary deadlock.
+    """
     import pytorch_lightning as pl
-    import torch.distributed as dist
 
     class SessionGuardCallback(pl.Callback):
         def __init__(self) -> None:
@@ -398,20 +399,20 @@ def build_session_guard_callback(
             self.session_epochs_done = 0
             self.stopped_early_for_session = False
             self.stop_reason: str | None = None
-            self._gloo_group: Any = None
+            self._stop_sentinel = self.output_dir / ".session_stop_signal"
 
         def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            self.start_time = time.monotonic()
+            if trainer.is_global_zero and self._stop_sentinel.exists():
                 try:
-                    self._gloo_group = dist.new_group(backend="gloo")
-                except Exception:
-                    self._gloo_group = None
+                    self._stop_sentinel.unlink()
+                except OSError:
+                    pass
 
         def _prune_periodic_ckpts(self) -> None:
             if self.keep_all_checkpoints:
                 return
             for path in self.output_dir.glob("checkpoint_*.ckpt"):
-                # Never delete last.ckpt or .pth best weights
                 if path.name == "last.ckpt":
                     continue
                 try:
@@ -451,21 +452,23 @@ def build_session_guard_callback(
 
             should_stop = False
             reason: str | None = None
-            if trainer.is_global_zero and completed_epochs < self.target_epochs:
+            if completed_epochs < self.target_epochs:
                 if self.max_session_epochs is not None and self.session_epochs_done >= self.max_session_epochs:
                     should_stop = True
                     reason = f"Reached session epoch cap ({self.session_epochs_done}/{self.max_session_epochs} epochs this session)"
                 elif self.max_session_minutes is not None and elapsed_min >= self.max_session_minutes:
                     should_stop = True
                     reason = f"Reached session time cap ({elapsed_min:.1f} >= {self.max_session_minutes:.1f} min)"
+                elif self._stop_sentinel.is_file():
+                    should_stop = True
+                    reason = "Session stop signal received from rank 0"
 
-            # Broadcast stop decision over CPU gloo group (never touches NCCL GPU streams!).
-            decision: list[Any] = [should_stop, reason]
-            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                dist.broadcast_object_list(decision, src=0, group=self._gloo_group)
-
-            should_stop, reason = bool(decision[0]), decision[1]
             if should_stop:
+                if trainer.is_global_zero:
+                    try:
+                        self._stop_sentinel.write_text(str(reason or "stop") + "\n", encoding="utf-8")
+                    except OSError:
+                        pass
                 self.stopped_early_for_session = True
                 self.stop_reason = str(reason)
                 trainer.should_stop = True
@@ -481,6 +484,11 @@ def build_session_guard_callback(
         def on_fit_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             if trainer.is_global_zero:
                 self._prune_periodic_ckpts()
+                if self._stop_sentinel.exists():
+                    try:
+                        self._stop_sentinel.unlink()
+                    except OSError:
+                        pass
             self._write_status(trainer, finished_flag=True)
 
     return SessionGuardCallback()
@@ -702,37 +710,28 @@ def main(argv: list[str] | None = None) -> int:
     from rfdetr.training import RFDETRDataModule, RFDETRModelModule, build_trainer
 
     allowed_fields = get_supported_train_fields(TrainConfig)
-    # Handle WandbLogger ourselves when enabled so we can pass persistent id + resume="allow"
-    wandb_for_tc = dict(wandb_settings)
-    wandb_for_tc["enabled"] = False
+    # Pass wandb=True natively into TrainConfig (exact same path as verified Stage 1 Uji 3)
+    # and use WANDB_RUN_ID / WANDB_RESUME env vars for seamless cross-session resume —
+    # never mutate trainer.loggers after Trainer.__init__ under DDP.
+    if wandb_settings["enabled"] and wandb_run_id:
+        os.environ["WANDB_RUN_ID"] = wandb_run_id
+        os.environ["WANDB_RESUME"] = "allow"
+
     train_kwargs, dropped_fields = build_train_kwargs(
         cfg=cfg,
         args=args,
         dataset_dir=dataset_dir,
         output_dir=output_dir,
         world_size=world_size,
-        wandb_settings=wandb_for_tc,
+        wandb_settings=wandb_settings,
         allowed_fields=allowed_fields,
         resume_ckpt=resume_ckpt,
     )
 
-    # Separate trainer-only kwargs and configure a safer DDPStrategy for Kaggle T4 x2:
-    # - static_graph=False prevents reducer hangs on natural RSNA batches (where 77.5% negative
-    #   images can produce all-negative batches on one rank after EMA weight swaps).
-    # - timeout=10m ensures any future collective stall fails loudly instead of hanging for hours.
+    # Keep RF-DETR's native strategy="ddp" (proven deadlock-free in Stage 1 Uji 3).
     trainer_extra_kwargs: dict[str, Any] = {}
     if allowed_fields is not None and "devices" not in allowed_fields and "devices" in train_kwargs:
         trainer_extra_kwargs["devices"] = train_kwargs.pop("devices")
-    if world_size > 1:
-        from datetime import timedelta
-        from pytorch_lightning.strategies import DDPStrategy
-
-        trainer_extra_kwargs["strategy"] = DDPStrategy(
-            find_unused_parameters=True,
-            static_graph=False,
-            gradient_as_bucket_view=False,
-            timeout=timedelta(minutes=10),
-        )
 
     print(
         f"[DDP preflight] rank={rank}/{world_size} local_rank={local_rank} gpu={gpu_name} mode={args.mode}",
@@ -804,24 +803,6 @@ def main(argv: list[str] | None = None) -> int:
         extra_callbacks=extra_callbacks,
         **trainer_extra_kwargs,
     )
-
-    # Attach persistent WandbLogger (Forge / W&B) with id + resume="allow"
-    if wandb_settings["enabled"]:
-        try:
-            from pytorch_lightning.loggers import WandbLogger
-
-            wb_logger = WandbLogger(
-                name=wandb_settings["run"],
-                project=wandb_settings["project"],
-                save_dir=str(output_dir),
-                id=wandb_run_id,
-                resume="allow",
-            )
-            if isinstance(trainer.loggers, list):
-                trainer.loggers.append(wb_logger)
-        except Exception as exc:
-            if is_main_process():
-                print(f"[WARN] Could not attach Forge/W&B logger ({exc}); continuing with CSVLogger.", flush=True)
 
     if is_main_process():
         eff_bs = int(train_config.batch_size) * int(train_config.grad_accum_steps) * world_size
