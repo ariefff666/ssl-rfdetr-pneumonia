@@ -371,12 +371,12 @@ Seluruh konfigurasi memakai hyperparameter identik pada Tabel III-3 dengan augme
 | *Learning rate*                | *Detection head* $= 1 \times 10^{-4}$; *encoder* $= 5 \times 10^{-5}$   |
 | *LR scheduler* & *warmup*      | *Cosine annealing* dengan *warmup* $2$ epoch                            |
 | EMA bobot                      | Aktif (`use_ema = true`), validasi dilakukan pada bobot EMA             |
-| *Early stopping*               | Aktif pada metrik validasi EMA (`patience = 12`, `min_delta = 0,002`)   |
+| *Early stopping*               | Aktif pada metrik validasi EMA (`patience = 15`, `min_delta = 0,001`)   |
 | Seleksi *checkpoint* ganda     | `checkpoint_best_rsna.pth` (RSNA Official tertinggi) & `checkpoint_best_total.pth` (COCO $\text{mAP@50:95}$ tertinggi) |
 | Manajemen sesi Kaggle 12 jam   | Batas aman $600$ menit per sesi; *resume* via `last.ckpt` dengan `metrics.csv` & *run ID* Forge/W&B tersambung |
 | *Random seed* & determinisme   | `seed = 42` (`pl.seed_everything(workers=True)`, `deterministic="warn"`) |
 
-Penerapan *early stopping* (`patience = 12`, `min_delta = 0,002`) secara identik pada seluruh mode didasarkan pada observasi empiris bahwa performa validasi mencapai puncak sebelum epoch ke-50 dan mulai mengalami *overfitting* pada epoch lanjut; mekanisme ini menghemat $40\text{--}60\%$ biaya komputasi tanpa memengaruhi keadilan perbandingan.
+Penerapan *early stopping* (`patience = 15`, `min_delta = 0,001`) secara identik pada seluruh mode didasarkan pada observasi empiris bahwa performa validasi mencapai puncak sebelum epoch ke-50 dan mulai mengalami *overfitting* pada epoch lanjut; mekanisme ini menghemat $35\text{--}50\%$ biaya komputasi tanpa memotong fase konvergensi pada fraksi data besar maupun memengaruhi keadilan perbandingan.
 
 ### 3.3.4. Tahap 4: Evaluasi dan Uji Signifikansi Statistik
 

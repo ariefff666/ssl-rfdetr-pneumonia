@@ -309,12 +309,12 @@ def build_train_kwargs(
     early_stopping_patience = int(
         args.patience
         if getattr(args, "patience", None) is not None
-        else train_cfg.get("early_stopping_patience", 12)
+        else train_cfg.get("early_stopping_patience", 15)
     )
     early_stopping_min_delta = float(
         args.early_stopping_min_delta
         if getattr(args, "early_stopping_min_delta", None) is not None
-        else train_cfg.get("early_stopping_min_delta", 0.002)
+        else train_cfg.get("early_stopping_min_delta", 0.001)
     )
 
     distributed = world_size > 1
@@ -589,7 +589,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     es_group.add_argument("--early-stopping", dest="early_stopping", action="store_true", help="Enable early stopping on EMA val metric")
     es_group.add_argument("--no-early-stopping", dest="early_stopping", action="store_false", help="Disable early stopping (run full epochs)")
     parser.set_defaults(early_stopping=None)
-    parser.add_argument("--patience", type=int, default=None, help="Early stopping patience in epochs (default from YAML: 12)")
+    parser.add_argument("--patience", type=int, default=None, help="Early stopping patience in epochs (default from YAML: 15)")
     parser.add_argument("--early-stopping-min-delta", type=float, default=None, help="Minimum val improvement to reset patience")
 
     # Per-epoch official RSNA evaluation toggle

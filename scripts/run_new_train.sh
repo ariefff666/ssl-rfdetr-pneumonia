@@ -46,7 +46,7 @@
 #   --resolution N / --eval-interval N / --lr-scheduler <cosine|step> / --seed N
 #       Override resolusi (default 512), interval validasi, scheduler LR, dan seed (default 42).
 #   --early-stopping / --no-early-stopping / --patience N
-#       Aktifkan (default YAML: ON, patience=12) atau matikan early stopping untuk menghemat kuota GPU.
+#       Aktifkan (default YAML: ON, patience=15) atau matikan early stopping untuk menghemat kuota GPU.
 #   --run-name NAME       : Override nama folder checkpoint & nama run Forge/W&B (mode tunggal).
 #   --config PATH         : Path file YAML config alternatif.
 #   --manifest PATH       : Path file rsna_split_manifest.csv kustom.
