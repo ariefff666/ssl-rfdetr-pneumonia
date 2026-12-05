@@ -22,7 +22,6 @@ Usage (multi-GPU DDP on Kaggle T4x2):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import inspect
 import json
 import os
@@ -31,6 +30,7 @@ import random
 import subprocess
 import sys
 import time
+import uuid
 import warnings
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -194,24 +194,22 @@ def resolve_resume_checkpoint(resume_arg: str | None, output_dir: Path) -> Path 
 
 
 def resolve_wandb_run_id(output_dir: Path, run_name: str, resume_ckpt: Path | None) -> str:
-    """Return a stable W&B / Forge run ID so resumed Kaggle sessions continue the same run."""
+    """Return a Forge/W&B run ID: reuses saved ID on --resume, generates fresh ID on new runs."""
     id_file = output_dir / "wandb_run_id.txt"
-    if id_file.is_file():
-        existing = id_file.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
     if resume_ckpt is not None:
-        sibling_id_file = resume_ckpt.parent / "wandb_run_id.txt"
-        if sibling_id_file.is_file():
-            existing = sibling_id_file.read_text(encoding="utf-8").strip()
-            if existing:
-                if is_main_process():
-                    id_file.write_text(existing + "\n", encoding="utf-8")
-                return existing
-    # Deterministic-length readable ID unique per output_dir + run_name
-    digest = hashlib.sha1(f"{run_name}:{output_dir.name}".encode("utf-8")).hexdigest()[:10]
-    run_id = f"rsna-{digest}"
+        for candidate in (id_file, resume_ckpt.parent / "wandb_run_id.txt"):
+            if candidate.is_file():
+                existing = candidate.read_text(encoding="utf-8").strip()
+                if existing:
+                    if is_main_process() and candidate != id_file:
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                        id_file.write_text(existing + "\n", encoding="utf-8")
+                    return existing
+
+    # Fresh run -> unique ID so re-running the same experiment name never appends onto an old Forge run.
+    run_id = f"rsna-{uuid.uuid4().hex[:10]}"
     if is_main_process():
+        output_dir.mkdir(parents=True, exist_ok=True)
         id_file.write_text(run_id + "\n", encoding="utf-8")
     return run_id
 
@@ -739,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     # Pass wandb=True natively into TrainConfig (exact same path as verified Stage 1 Uji 3)
     # and use WANDB_RUN_ID / WANDB_RESUME env vars for seamless cross-session resume —
     # never mutate trainer.loggers after Trainer.__init__ under DDP.
-    if wandb_settings["enabled"] and wandb_run_id:
+    if wandb_settings["enabled"] and wandb_run_id and is_main_process():
         os.environ["WANDB_RUN_ID"] = wandb_run_id
         os.environ["WANDB_RESUME"] = "allow"
 

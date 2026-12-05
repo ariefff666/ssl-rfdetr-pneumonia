@@ -15,6 +15,7 @@ from new_train.visualize import (
     compute_bootstrap_ci,
     compute_mcnemar,
     format_comparison_markdown,
+    save_comparison_tables,
 )
 
 
@@ -141,6 +142,40 @@ class BackboneAndVisualizeTests(unittest.TestCase):
         mc = compute_mcnemar([True] * 25 + [False] * 5, [True] * 10 + [False] * 20)
         self.assertTrue(mc["significant_005"])
         self.assertEqual(mc["contingency"]["a_right_b_wrong"], 15)
+
+    def test_save_comparison_tables_preserves_valid_and_test_separately(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        modes_val = [
+            {"key": "baseline", "short": "Baseline", "metrics": {"rsna_score_official": 0.21, "coco_map_50_95": 0.14}},
+        ]
+        modes_test = [
+            {"key": "baseline", "short": "Baseline", "metrics": {"rsna_score_official": 0.23, "coco_map_50_95": 0.16}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            save_comparison_tables(modes_val, fraction=25, split="valid", output_dir=out_dir)
+            save_comparison_tables(modes_test, fraction=25, split="test", output_dir=out_dir)
+
+            val_json = out_dir / "metrics_frac25_valid.json"
+            test_json = out_dir / "metrics_frac25_test.json"
+            self.assertTrue(val_json.is_file())
+            self.assertTrue(test_json.is_file())
+            self.assertTrue((out_dir / "comparison_table_frac25_valid.csv").is_file())
+            self.assertTrue((out_dir / "comparison_table_frac25_test.csv").is_file())
+            self.assertTrue((out_dir / "comparison_table_frac25_valid.md").is_file())
+            self.assertTrue((out_dir / "comparison_table_frac25_test.md").is_file())
+
+            self.assertAlmostEqual(
+                json.loads(val_json.read_text(encoding="utf-8"))["models"]["baseline"]["rsna_score_official"],
+                0.21,
+            )
+            self.assertAlmostEqual(
+                json.loads(test_json.read_text(encoding="utf-8"))["models"]["baseline"]["rsna_score_official"],
+                0.23,
+            )
 
 
 if __name__ == "__main__":

@@ -539,6 +539,33 @@ def build_rsna_eval_callback(
 
         def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._image_ids, self._gt_by_image, _ = load_coco_ground_truth(self.dataset_dir, "valid")
+            # Restore high-water mark when resuming so a resumed session never overwrites
+            # a better checkpoint_best_rsna.pth produced in an earlier Kaggle session.
+            if self.output_dir is not None and trainer.is_global_zero:
+                existing_best = self.output_dir / "checkpoint_best_rsna.pth"
+                if existing_best.is_file() and getattr(trainer, "ckpt_path", None):
+                    try:
+                        prev = torch.load(str(existing_best), map_location="cpu", weights_only=False)
+                        prev_score = prev.get("rsna_mAP_official")
+                        if isinstance(prev_score, (int, float)) and math.isfinite(float(prev_score)):
+                            self._best_rsna_official = max(self._best_rsna_official, float(prev_score))
+                            self._best_rsna_epoch = int(prev.get("epoch", -1))
+                    except Exception:
+                        pass
+
+        def state_dict(self) -> dict[str, Any]:
+            return {
+                "best_rsna_official": float(self._best_rsna_official),
+                "best_rsna_epoch": int(self._best_rsna_epoch),
+            }
+
+        def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+            prev = state_dict.get("best_rsna_official")
+            if isinstance(prev, (int, float)) and math.isfinite(float(prev)):
+                self._best_rsna_official = float(prev)
+            prev_ep = state_dict.get("best_rsna_epoch")
+            if isinstance(prev_ep, int):
+                self._best_rsna_epoch = prev_ep
 
         def on_validation_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._local_preds.clear()

@@ -10,6 +10,7 @@ from new_train.train import (
     filter_train_kwargs,
     parse_args,
     resolve_resume_checkpoint,
+    resolve_wandb_run_id,
     resolve_wandb_settings,
 )
 
@@ -166,6 +167,26 @@ class TrainConfigTests(unittest.TestCase):
             (d / "checkpoint_best_rsna.pth").write_bytes(b"rsna")
             self.assertEqual(find_checkpoint(d, preference="rsna").name, "checkpoint_best_rsna.pth")
             self.assertEqual(find_checkpoint(d, preference="coco").name, "checkpoint_best_total.pth")
+
+    def test_wandb_run_id_fresh_vs_resume(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run_out"
+            first_id = resolve_wandb_run_id(out_dir, "rfdetr-new-frac25-baseline-s42", resume_ckpt=None)
+            self.assertTrue(first_id.startswith("rsna-"))
+            self.assertEqual((out_dir / "wandb_run_id.txt").read_text(encoding="utf-8").strip(), first_id)
+
+            # Resuming reuses the exact same run ID
+            ckpt = out_dir / "last.ckpt"
+            ckpt.write_bytes(b"fake")
+            resumed_id = resolve_wandb_run_id(out_dir, "rfdetr-new-frac25-baseline-s42", resume_ckpt=ckpt)
+            self.assertEqual(resumed_id, first_id)
+
+            # Starting a fresh run (resume_ckpt=None) creates a brand-new ID
+            fresh_id = resolve_wandb_run_id(out_dir, "rfdetr-new-frac25-baseline-s42", resume_ckpt=None)
+            self.assertNotEqual(fresh_id, first_id)
+            self.assertEqual((out_dir / "wandb_run_id.txt").read_text(encoding="utf-8").strip(), fresh_id)
 
 
 if __name__ == "__main__":

@@ -247,18 +247,18 @@ def save_comparison_tables(modes: list[dict[str, Any]], fraction: int, split: st
     output_dir.mkdir(parents=True, exist_ok=True)
     active = [m for m in modes if m.get("metrics")]
 
-    # 1. Machine-readable JSON (used by cross-fraction tracker)
+    # 1. Machine-readable JSON (used by cross-fraction tracker; split-scoped so valid & test never collide)
     json_payload = {
         "fraction": int(fraction),
         "split": split,
         "models": {m["key"]: m["metrics"] for m in active},
     }
-    json_path = output_dir / f"metrics_frac{fraction}.json"
+    json_path = output_dir / f"metrics_frac{fraction}_{split}.json"
     json_path.write_text(json.dumps(json_payload, indent=2) + "\n", encoding="utf-8")
 
     # 2. CSV table
     rows = build_comparison_rows(active)
-    csv_path = output_dir / f"comparison_table_frac{fraction}.csv"
+    csv_path = output_dir / f"comparison_table_frac{fraction}_{split}.csv"
     fieldnames = ["metric"] + [m["key"] for m in active]
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames)
@@ -272,7 +272,7 @@ def save_comparison_tables(modes: list[dict[str, Any]], fraction: int, split: st
 
     # 3. Markdown table
     md_text = format_comparison_markdown(active, fraction, split)
-    md_path = output_dir / f"comparison_table_frac{fraction}.md"
+    md_path = output_dir / f"comparison_table_frac{fraction}_{split}.md"
     md_path.write_text(md_text, encoding="utf-8")
 
     print("\n" + md_text, flush=True)
@@ -1015,26 +1015,33 @@ def plot_qualitative_examples(
         print(f"  [Viz] Saved: {save_path.name}", flush=True)
 
 
-def plot_cross_fraction_efficiency(output_dir: Path) -> None:
-    """Plot cross-fraction data-efficiency curve across all frac* sibling folders."""
+def plot_cross_fraction_efficiency(output_dir: Path, split: str = "valid") -> None:
+    """Plot cross-fraction data-efficiency curve across all frac* sibling folders for ``split``."""
     plt = _configure_matplotlib()
     import numpy as np
 
     base = output_dir.parent
     records: list[dict[str, Any]] = []
     for frac_dir in sorted(base.glob("frac*")):
-        for jf in sorted(frac_dir.glob("metrics_frac*.json")):
+        candidates = sorted(frac_dir.glob(f"metrics_frac*_{split}.json"))
+        if not candidates:
+            # Backward-compatible fallback for older non-split-scoped metrics_frac*.json files
+            candidates = [
+                p for p in sorted(frac_dir.glob("metrics_frac*.json"))
+                if not p.name.endswith("_valid.json") and not p.name.endswith("_test.json")
+            ]
+        for jf in candidates:
             data = _load_json(jf)
-            if data and isinstance(data.get("models"), dict):
+            if data and isinstance(data.get("models"), dict) and data.get("split", split) == split:
                 records.append(data)
                 break
 
     if len(records) < 2:
-        print("  [Skip] Need >= 2 evaluated fractions for cross-fraction efficiency curve", flush=True)
+        print(f"  [Skip] Need >= 2 evaluated fractions ({split}) for cross-fraction efficiency curve", flush=True)
         return
 
     fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.2))
-    fig.suptitle("Data Efficiency Across Training Fractions (25% -> 100%)", fontsize=14, fontweight="bold")
+    fig.suptitle(f"Data Efficiency Across Training Fractions (25% -> 100%, {split})", fontsize=14, fontweight="bold")
     specs = [
         ("rsna_score_official", "RSNA Official mAP@[0.40:0.75]"),
         ("coco_map_50_95", "COCO mAP@50:95"),
@@ -1072,7 +1079,7 @@ def plot_cross_fraction_efficiency(output_dir: Path) -> None:
         return
 
     plt.tight_layout()
-    save_path = base / "cross_fraction_efficiency.png"
+    save_path = base / f"cross_fraction_efficiency_{split}.png"
     plt.savefig(save_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     print(f"  [Viz] Saved: {save_path}", flush=True)
@@ -1153,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("\n[7/7] Qualitative detections skipped (--skip-qualitative).", flush=True)
 
-    plot_cross_fraction_efficiency(args.output_dir)
+    plot_cross_fraction_efficiency(args.output_dir, split=args.split)
     print(f"\n[Viz] All artifacts saved to: {args.output_dir}", flush=True)
     return 0
 
