@@ -446,6 +446,46 @@ def print_rsna_epoch_table(
         print(format_rsna_epoch_table(epoch_display, max_epochs, best_official, best_pos), flush=True)
 
 
+def resolve_eval_state_dict(
+    trainer: Any,
+    pl_module: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """Return ``(state_dict, source)`` matching the weights ``validation_step`` evaluated.
+
+    In RF-DETR >=1.13 (``eval_base_model=False`` default), ``validation_step`` forwards
+    through the EMA model managed by ``RFDETREMACallback``, NOT ``pl_module.model``.
+    Saving ``pl_module.model`` would therefore create a metric/weights mismatch between
+    the EMA validation score and the saved checkpoint.
+    """
+    tc = getattr(pl_module, "train_config", None)
+    eval_base_model = bool(getattr(tc, "eval_base_model", False)) if tc is not None else False
+
+    if not eval_base_model and trainer is not None:
+        for cb in getattr(trainer, "callbacks", ()) or ():
+            getter = getattr(cb, "get_ema_model_state_dict", None)
+            if callable(getter):
+                ema_sd = getter()
+                if isinstance(ema_sd, dict) and ema_sd:
+                    cleaned = {
+                        k: (v.detach().cpu() if hasattr(v, "detach") else v)
+                        for k, v in ema_sd.items()
+                        if k != "_extra_state" and not k.endswith("._extra_state")
+                    }
+                    return cleaned, "ema"
+                break
+
+    model_obj = getattr(pl_module, "model", None)
+    if model_obj is None:
+        return None, "none"
+    raw_model = getattr(model_obj, "_orig_mod", model_obj)
+    cleaned = {
+        k: (v.detach().cpu() if hasattr(v, "detach") else v)
+        for k, v in raw_model.state_dict().items()
+        if k != "_extra_state" and not k.endswith("._extra_state")
+    }
+    return cleaned, "regular"
+
+
 def build_rsna_eval_callback(
     dataset_dir: Path | str,
     eval_interval: int = 1,
@@ -483,7 +523,9 @@ def build_rsna_eval_callback(
             self._image_ids: list[int] = []
             self._gt_by_image: dict[int, list[list[float]]] = {}
             self._local_preds: dict[int, list[list[float]]] = {}
-            self._best_rsna_official: float = -1.0
+            # Start at 0.0 so a zero-score Epoch 0 never locks in checkpoint_best_rsna.pth;
+            # evaluate.py will cleanly fall back to checkpoint_best_total.pth if RSNA never exceeds 0.
+            self._best_rsna_official: float = 0.0
             self._best_rsna_epoch: int = -1
 
         def _save_best_rsna_checkpoint(
@@ -494,27 +536,30 @@ def build_rsna_eval_callback(
         ) -> None:
             if self.output_dir is None:
                 return
-            model_obj = getattr(pl_module, "model", None)
-            if model_obj is None:
+            state_dict, weight_source = resolve_eval_state_dict(trainer, pl_module)
+            if not state_dict:
                 return
-            raw_model = getattr(model_obj, "_orig_mod", model_obj)
             mc = self.model_config or getattr(pl_module, "model_config", None)
             mc_dump = mc.model_dump() if hasattr(mc, "model_dump") else {}
+            ce_weight = state_dict.get("class_embed.weight")
+            if isinstance(ce_weight, torch.Tensor) and ce_weight.ndim == 2:
+                mc_dump["num_classes"] = int(ce_weight.shape[0] - 1)
             tc = getattr(pl_module, "train_config", None)
             tc_dump = tc.model_dump() if hasattr(tc, "model_dump") else {}
             args_dict = dict(mc_dump)
             args_dict.update({k: v for k, v in tc_dump.items() if k not in args_dict})
-            args_dict["num_classes"] = int(getattr(mc, "num_classes", 1) if mc is not None else 1)
+            args_dict["num_classes"] = int(mc_dump.get("num_classes", 1))
             args_dict["class_names"] = ["Lung Opacity"]
 
             self.output_dir.mkdir(parents=True, exist_ok=True)
             dest = self.output_dir / "checkpoint_best_rsna.pth"
             payload = {
-                "model": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
+                "model": state_dict,
                 "model_config": mc_dump,
                 "model_name": str(getattr(mc, "model_name", "RFDETRSmall") or "RFDETRSmall"),
                 "args": args_dict,
                 "epoch": int(trainer.current_epoch),
+                "weight_source": weight_source,
                 "rsna_mAP_official": float(best_off["rsna_score_official"]),
                 "rsna_best_conf": float(best_off["conf_threshold"]),
             }
@@ -524,7 +569,7 @@ def build_rsna_eval_callback(
             print(
                 f"[RSNAEval] Saved new best RSNA checkpoint -> {dest.name} "
                 f"(epoch {int(trainer.current_epoch)}, RSNA={best_off['rsna_score_official']:.4f}, "
-                f"conf={best_off['conf_threshold']:.2f})",
+                f"conf={best_off['conf_threshold']:.2f}, weights={weight_source})",
                 flush=True,
             )
 
@@ -691,7 +736,11 @@ def build_rsna_eval_callback(
 
             best_off = payload["best_official"]
             best_pos = payload["best_pos"]
-            improved = best_off["rsna_score_official"] > self._best_rsna_official
+            max_conf = float(payload.get("max_pred_conf", 0.0))
+            improved = (
+                best_off["rsna_score_official"] > 0.0
+                and best_off["rsna_score_official"] > self._best_rsna_official
+            )
             if improved:
                 self._best_rsna_official = float(best_off["rsna_score_official"])
                 self._best_rsna_epoch = int(trainer.current_epoch)
@@ -702,8 +751,20 @@ def build_rsna_eval_callback(
                 best_official=best_off,
                 best_pos=best_pos,
             )
+            min_sweep = min(self.conf_thresholds) if self.conf_thresholds else 0.05
+            if best_off["rsna_score_official"] == 0.0 and max_conf < min_sweep:
+                print(
+                    f"[RSNAEval] Note: max foreground confidence={max_conf:.4f} < min sweep threshold "
+                    f"{min_sweep:.2f} (normal in early/smoke epochs with few steps; Val F1 sweep includes conf=0.00).",
+                    flush=True,
+                )
 
         def _compute_payload(self, pred_by_image: dict[int, list[list[float]]]) -> dict[str, Any]:
+            max_pred_conf = 0.0
+            for boxes in pred_by_image.values():
+                for b in boxes:
+                    if b[4] > max_pred_conf:
+                        max_pred_conf = float(b[4])
             sweep = sweep_rsna_thresholds(
                 image_ids=self._image_ids,
                 gt_by_image=self._gt_by_image,
@@ -728,6 +789,7 @@ def build_rsna_eval_callback(
                 "best_official": best_off,
                 "best_pos": best_pos,
                 "log_scalars": log_scalars,
+                "max_pred_conf": max_pred_conf,
             }
 
     return RSNAEvalCallback()

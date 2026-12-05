@@ -5,9 +5,11 @@ from __future__ import annotations
 import unittest
 
 from new_train.backbones import normalize_rfdetr_backbone_key
+from new_train.evaluate import extract_foreground_predictions
 from new_train.rsna_metrics import (
     compute_iou,
     evaluate_rsna_at_threshold,
+    resolve_eval_state_dict,
     score_image_rsna,
     sweep_rsna_thresholds,
 )
@@ -176,6 +178,61 @@ class BackboneAndVisualizeTests(unittest.TestCase):
                 json.loads(test_json.read_text(encoding="utf-8"))["models"]["baseline"]["rsna_score_official"],
                 0.23,
             )
+
+    def test_extract_foreground_predictions_rejects_background_slot(self) -> None:
+        class DummyDetections:
+            def __init__(self) -> None:
+                self.xyxy = [
+                    [10.0, 20.0, 110.0, 120.0],
+                    [5.0, 5.0, 50.0, 50.0],
+                    [30.0, 40.0, 130.0, 140.0],
+                ]
+                self.confidence = [0.42, 0.99, 0.81]
+                self.class_id = [0, 1, 0]
+                self.data = {"class_name": ["Lung Opacity", "__background__", "Lung Opacity"]}
+
+        preds = extract_foreground_predictions(DummyDetections(), target_class_id=0, max_dets_per_image=300)
+        self.assertEqual(len(preds), 2)
+        # Highest foreground confidence first; background (0.99, class_id=1) MUST be rejected!
+        self.assertAlmostEqual(preds[0][4], 0.81)
+        self.assertAlmostEqual(preds[1][4], 0.42)
+
+    def test_resolve_eval_state_dict_prefers_ema_over_live_model(self) -> None:
+        class DummyModel:
+            def state_dict(self) -> dict:
+                return {"w": "live_weights", "layer._extra_state": "drop_me"}
+
+        class DummyEMA:
+            def get_ema_model_state_dict(self) -> dict:
+                return {"w": "ema_weights", "layer._extra_state": "drop_me"}
+
+        class DummyTrainCfg:
+            def __init__(self, eval_base: bool) -> None:
+                self.eval_base_model = eval_base
+
+        class DummyModule:
+            def __init__(self, eval_base: bool) -> None:
+                self.model = DummyModel()
+                self.train_config = DummyTrainCfg(eval_base)
+
+        class DummyTrainer:
+            def __init__(self, callbacks: list) -> None:
+                self.callbacks = callbacks
+
+        # Default (eval_base_model=False) -> MUST select EMA weights and strip _extra_state
+        sd, src = resolve_eval_state_dict(DummyTrainer([DummyEMA()]), DummyModule(eval_base=False))
+        self.assertEqual(src, "ema")
+        self.assertEqual(sd, {"w": "ema_weights"})
+
+        # eval_base_model=True -> uses live weights
+        sd_live, src_live = resolve_eval_state_dict(DummyTrainer([DummyEMA()]), DummyModule(eval_base=True))
+        self.assertEqual(src_live, "regular")
+        self.assertEqual(sd_live, {"w": "live_weights"})
+
+        # No EMA callback -> falls back cleanly to live weights
+        sd_fb, src_fb = resolve_eval_state_dict(DummyTrainer([]), DummyModule(eval_base=False))
+        self.assertEqual(src_fb, "regular")
+        self.assertEqual(sd_fb, {"w": "live_weights"})
 
 
 if __name__ == "__main__":

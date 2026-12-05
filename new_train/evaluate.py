@@ -106,6 +106,18 @@ def load_rfdetr_for_inference(checkpoint_path: Path, resolution: int | None = No
                 torch.save({"model": sd}, str(tmp_pth))
                 load_path = tmp_pth
 
+    # Prefer RFDETR.from_checkpoint when no custom resolution override is given so saved
+    # model_config / class_names are restored identically to training.
+    if resolution is None:
+        try:
+            from rfdetr import RFDETR
+
+            if hasattr(RFDETR, "from_checkpoint"):
+                model = RFDETR.from_checkpoint(str(load_path), trust_checkpoint=True)
+                return model, load_path
+        except Exception:
+            pass
+
     kwargs: dict[str, Any] = {"pretrain_weights": str(load_path), "num_classes": 1}
     if resolution is not None:
         kwargs["resolution"] = int(resolution)
@@ -213,13 +225,50 @@ def compute_coco_metrics(
     }
 
 
+def extract_foreground_predictions(
+    detections: Any,
+    target_class_id: int = 0,
+    max_dets_per_image: int = 300,
+) -> list[list[float]]:
+    """Extract foreground ``[x1, y1, x2, y2, score]`` predictions from Supervision Detections.
+
+    IMPORTANT: For a fine-tuned 1-class RF-DETR model (``num_classes=1``), ``class_embed``
+    has 2 rows: index ``0`` is the foreground class (``Lung Opacity``) and index ``1`` is
+    the no-object / ``__background__`` slot. Calling ``model.predict(..., threshold=float)``
+    can return both slots, so we MUST strictly reject ``__background__`` and any class ID
+    other than ``target_class_id`` (0).
+    """
+    preds: list[list[float]] = []
+    if not hasattr(detections, "xyxy") or detections.xyxy is None or len(detections.xyxy) == 0:
+        return preds
+
+    confs = detections.confidence
+    class_ids = getattr(detections, "class_id", None)
+    data_map = getattr(detections, "data", None)
+    class_names = data_map.get("class_name") if isinstance(data_map, dict) else None
+
+    for i, (box, conf) in enumerate(zip(detections.xyxy, confs)):
+        if class_names is not None and i < len(class_names):
+            cname = str(class_names[i])
+            if cname == "__background__":
+                continue
+        if class_ids is not None and int(class_ids[i]) != target_class_id:
+            continue
+        vals = box.tolist() if hasattr(box, "tolist") else list(box)
+        score = conf.item() if hasattr(conf, "item") else float(conf)
+        preds.append([float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]), float(score)])
+
+    preds.sort(key=lambda p: p[4], reverse=True)
+    return preds[:max_dets_per_image]
+
+
 def run_inference_on_split(
     model: Any,
     dataset_dir: Path,
     split: str,
     coco: dict[str, Any],
-    min_threshold: float = 0.01,
-    max_dets_per_image: int = 100,
+    min_threshold: float = 0.001,
+    max_dets_per_image: int = 300,
     max_images: int | None = None,
 ) -> tuple[list[int], dict[int, list[list[float]]], float]:
     """Run inference over a COCO split and return (image_ids, pred_by_image, elapsed_sec)."""
@@ -232,6 +281,8 @@ def run_inference_on_split(
     split_dir = dataset_dir / split
     image_ids: list[int] = []
     pred_by_image: dict[int, list[list[float]]] = {}
+    total_dets = 0
+    max_conf = 0.0
 
     t0 = time.monotonic()
     total = len(images)
@@ -243,26 +294,26 @@ def run_inference_on_split(
             rgb = im.convert("RGB")
             detections = model.predict(rgb, threshold=min_threshold)
 
-        preds: list[list[float]] = []
-        if hasattr(detections, "xyxy") and detections.xyxy is not None and len(detections.xyxy) > 0:
-            confs = detections.confidence
-            class_ids = getattr(detections, "class_id", None)
-            for i, (box, conf) in enumerate(zip(detections.xyxy, confs)):
-                # Accept class 0 (remapped) or class 1 (raw category id) for single-class Lung Opacity
-                if class_ids is not None and int(class_ids[i]) not in (0, 1):
-                    continue
-                vals = box.tolist() if hasattr(box, "tolist") else list(box)
-                score = conf.item() if hasattr(conf, "item") else float(conf)
-                preds.append([float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]), float(score)])
-
-        preds.sort(key=lambda p: p[4], reverse=True)
-        pred_by_image[img_id] = preds[:max_dets_per_image]
+        preds = extract_foreground_predictions(
+            detections,
+            target_class_id=0,
+            max_dets_per_image=max_dets_per_image,
+        )
+        total_dets += len(preds)
+        if preds and preds[0][4] > max_conf:
+            max_conf = preds[0][4]
+        pred_by_image[img_id] = preds
 
         if idx == 1 or idx % 250 == 0 or idx == total:
             elapsed = time.monotonic() - t0
             rate = idx / max(elapsed, 1e-6)
             print(f"[evaluate] {split}: {idx}/{total} images ({rate:.1f} img/s)", flush=True)
 
+    print(
+        f"[evaluate] Collected {total_dets} foreground detections across {total} images "
+        f"(min_thr={min_threshold}, max_conf={max_conf:.4f})",
+        flush=True,
+    )
     return image_ids, pred_by_image, time.monotonic() - t0
 
 
@@ -315,7 +366,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--conf-threshold", type=float, default=None, help="Fixed confidence threshold (required on test if --from-valid-json not set)")
     parser.add_argument("--from-valid-json", type=Path, default=None, help="Load frozen best confidence threshold from valid evaluation JSON")
     parser.add_argument("--box-resize-factor", type=float, default=1.0, help="Optional box resize factor (default 1.0)")
-    parser.add_argument("--min-threshold", type=float, default=0.01, help="Low inference threshold for full COCO + sweep")
+    parser.add_argument("--min-threshold", type=float, default=0.001, help="Low inference threshold for full COCO + sweep")
     parser.add_argument(
         "--checkpoint-preference",
         type=str,
