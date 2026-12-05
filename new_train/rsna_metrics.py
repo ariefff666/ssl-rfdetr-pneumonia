@@ -478,6 +478,7 @@ def build_rsna_eval_callback(
             self._gt_by_image: dict[int, list[list[float]]] = {}
             self._local_preds: dict[int, list[list[float]]] = {}
             self._best_rsna_official: float = -1.0
+            self._gloo_group: Any = None
 
         def _should_eval_epoch(self, trainer: pl.Trainer) -> bool:
             if trainer.sanity_checking:
@@ -490,6 +491,13 @@ def build_rsna_eval_callback(
 
         def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._image_ids, self._gt_by_image, _ = load_coco_ground_truth(self.dataset_dir, "valid")
+            # Use a dedicated CPU gloo process group for Python-object gather/broadcast so
+            # RSNA metrics never contend with NCCL GPU gradient streams on Kaggle T4 x2.
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                try:
+                    self._gloo_group = dist.new_group(backend="gloo")
+                except Exception:
+                    self._gloo_group = None
 
         def on_validation_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
             self._local_preds.clear()
@@ -581,7 +589,7 @@ def build_rsna_eval_callback(
 
             if is_dist:
                 gathered: list[dict[int, list[list[float]]] | None] = [None] * dist.get_world_size()
-                dist.all_gather_object(gathered, self._local_preds)
+                dist.all_gather_object(gathered, self._local_preds, group=self._gloo_group)
                 if trainer.is_global_zero:
                     merged: dict[int, list[list[float]]] = {}
                     for shard in gathered:
@@ -591,9 +599,9 @@ def build_rsna_eval_callback(
                                 if iid not in merged:
                                     merged[iid] = pboxes
                     metrics_payload[0] = self._compute_payload(merged)
-                # Broadcast tiny scalar dict to all ranks so every rank logs identical values
-                # without sync_dist collectives or asymmetric early-return barriers.
-                dist.broadcast_object_list(metrics_payload, src=0)
+                # Broadcast tiny scalar dict over CPU gloo group so every rank logs identical values
+                # without touching NCCL GPU streams.
+                dist.broadcast_object_list(metrics_payload, src=0, group=self._gloo_group)
             else:
                 metrics_payload[0] = self._compute_payload(self._local_preds)
 

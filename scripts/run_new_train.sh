@@ -33,6 +33,7 @@
 #   bash scripts/run_new_train.sh 0.25 --viz-only --restore-from /kaggle/input/<output-sebelumnya>
 #
 #   # 5. Opsi tambahan
+#   bash scripts/run_new_train.sh 0.25 --mode baseline --single-gpu        # paksa 1 GPU (bebas DDP/NCCL, eff BS tetap 16)
 #   bash scripts/run_new_train.sh 0.25 --mode baseline --no-rsna-eval      # matikan callback RSNA per-epoch
 #   bash scripts/run_new_train.sh 0.25 --mode baseline --balanced          # eksperimen train 1:1 (folder terpisah)
 # ==============================================================================
@@ -88,6 +89,7 @@ SKIP_VIZ=0
 SKIP_QUALITATIVE=0
 DISABLE_WANDB=0
 FORCE_SINGLE_GPU=0
+SINGLE_GPU_ID="0"
 FORCE_PREPARE=0
 
 # Parse optional positional fraction first (e.g. 0.25, 0.5, 0.75, 1.0)
@@ -247,6 +249,11 @@ while [[ $# -gt 0 ]]; do
         --single-gpu)
             FORCE_SINGLE_GPU=1
             ;;
+        --gpu-id)
+            shift
+            SINGLE_GPU_ID="$1"
+            FORCE_SINGLE_GPU=1
+            ;;
         --force-prepare)
             FORCE_PREPARE=1
             ;;
@@ -356,11 +363,20 @@ if [[ "${NEED_DEPS}" -eq 1 ]]; then
     pip install -q "rfdetr[train,loggers]" pyyaml timm matplotlib scipy
 fi
 
-# --- GPU Detection ---
+# --- GPU Detection & Single-GPU Isolation ---
+if [[ "${FORCE_SINGLE_GPU}" -eq 1 ]]; then
+    # Isolate exactly 1 GPU so PyTorch/Lightning/NCCL never initializes distributed collectives.
+    export CUDA_VISIBLE_DEVICES="${SINGLE_GPU_ID}"
+fi
 TOTAL_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count() if torch.cuda.is_available() else 0)")
 USE_DDP=0
 if [[ "${TOTAL_GPUS}" -ge 2 && "${FORCE_SINGLE_GPU}" -eq 0 ]]; then
     USE_DDP=1
+fi
+# Keep effective batch size consistent (= 16: batch_size 8 x grad_accum 2) on single GPU
+# unless user explicitly passed --grad-accum-steps or is running a smoke test.
+if [[ "${FORCE_SINGLE_GPU}" -eq 1 && "${SMOKE_MODE}" == "none" && -z "${OVERRIDE_GRAD_ACCUM}" ]]; then
+    OVERRIDE_GRAD_ACCUM="2"
 fi
 
 # --- Resolve Dataset Directory, Run Naming & Mode List ---

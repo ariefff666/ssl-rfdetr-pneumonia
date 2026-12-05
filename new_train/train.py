@@ -330,7 +330,9 @@ def build_train_kwargs(
         "strategy": "ddp" if distributed else "auto",
         "train_log_sync_dist": distributed,
         "pin_memory": True,
-        "persistent_workers": num_workers > 0,
+        # Avoid persistent_workers under DDP: on Kaggle's limited /dev/shm, keeping workers alive
+        # across the validation -> next-epoch boundary is a common source of epoch-1 stalls.
+        "persistent_workers": (num_workers > 0) and (not distributed),
     }
 
     if resume_ckpt is not None:
@@ -396,6 +398,14 @@ def build_session_guard_callback(
             self.session_epochs_done = 0
             self.stopped_early_for_session = False
             self.stop_reason: str | None = None
+            self._gloo_group: Any = None
+
+        def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                try:
+                    self._gloo_group = dist.new_group(backend="gloo")
+                except Exception:
+                    self._gloo_group = None
 
         def _prune_periodic_ckpts(self) -> None:
             if self.keep_all_checkpoints:
@@ -449,10 +459,10 @@ def build_session_guard_callback(
                     should_stop = True
                     reason = f"Reached session time cap ({elapsed_min:.1f} >= {self.max_session_minutes:.1f} min)"
 
-            # Broadcast stop decision identically to all DDP ranks so no rank hangs!
+            # Broadcast stop decision over CPU gloo group (never touches NCCL GPU streams!).
             decision: list[Any] = [should_stop, reason]
             if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                dist.broadcast_object_list(decision, src=0)
+                dist.broadcast_object_list(decision, src=0, group=self._gloo_group)
 
             should_stop, reason = bool(decision[0]), decision[1]
             if should_stop:
@@ -706,10 +716,23 @@ def main(argv: list[str] | None = None) -> int:
         resume_ckpt=resume_ckpt,
     )
 
-    # Separate trainer-only kwargs (if `devices` is not a TrainConfig field on some rfdetr versions)
+    # Separate trainer-only kwargs and configure a safer DDPStrategy for Kaggle T4 x2:
+    # - static_graph=False prevents reducer hangs on natural RSNA batches (where 77.5% negative
+    #   images can produce all-negative batches on one rank after EMA weight swaps).
+    # - timeout=10m ensures any future collective stall fails loudly instead of hanging for hours.
     trainer_extra_kwargs: dict[str, Any] = {}
     if allowed_fields is not None and "devices" not in allowed_fields and "devices" in train_kwargs:
         trainer_extra_kwargs["devices"] = train_kwargs.pop("devices")
+    if world_size > 1:
+        from datetime import timedelta
+        from pytorch_lightning.strategies import DDPStrategy
+
+        trainer_extra_kwargs["strategy"] = DDPStrategy(
+            find_unused_parameters=True,
+            static_graph=False,
+            gradient_as_bucket_view=False,
+            timeout=timedelta(minutes=10),
+        )
 
     print(
         f"[DDP preflight] rank={rank}/{world_size} local_rank={local_rank} gpu={gpu_name} mode={args.mode}",

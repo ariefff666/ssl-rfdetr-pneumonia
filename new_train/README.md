@@ -87,6 +87,7 @@ except Exception as e:
 | `--restore-from PATH` | Impor manifest, checkpoint, dan eval JSON dari Kaggle Output sebelumnya (bisa diulang beberapa kali). |
 | `--balanced` | Opsional: balance data train 1:1 (default tetap **natural**; disimpan di folder terpisah `_bal`). |
 | `--ssl-backbone PATH` | Override path bobot SSL (mis. uji ablasi `backbone_epoch_50 (p16).pth`). |
+| `--single-gpu` / `--gpu-id N` | Paksa training 1 GPU (`CUDA_VISIBLE_DEVICES=0`, tanpa DDP/NCCL; otomatis `grad_accum_steps=2` agar effective batch size tetap 16). |
 | `--no-wandb` | Matikan Forge / W&B dan gunakan CSVLogger lokal saja. |
 
 ---
