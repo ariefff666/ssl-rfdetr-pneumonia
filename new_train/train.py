@@ -728,10 +728,19 @@ def main(argv: list[str] | None = None) -> int:
         resume_ckpt=resume_ckpt,
     )
 
+    # Seed PyTorch Lightning + DataLoader workers consistently across runs/ranks.
+    import pytorch_lightning as pl
+
+    pl.seed_everything(seed, workers=True)
+
     # Keep RF-DETR's native strategy="ddp" (proven deadlock-free in Stage 1 Uji 3).
     trainer_extra_kwargs: dict[str, Any] = {}
     if allowed_fields is not None and "devices" not in allowed_fields and "devices" in train_kwargs:
         trainer_extra_kwargs["devices"] = train_kwargs.pop("devices")
+    if deterministic:
+        # build_trainer() defaults to deterministic=False; pass "warn" so cuDNN stays
+        # deterministic without crashing on CUDA ops like MSDeformAttn atomicAdd.
+        trainer_extra_kwargs["deterministic"] = "warn"
 
     print(
         f"[DDP preflight] rank={rank}/{world_size} local_rank={local_rank} gpu={gpu_name} mode={args.mode}",
