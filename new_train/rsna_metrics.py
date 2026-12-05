@@ -454,9 +454,13 @@ def build_rsna_eval_callback(
     min_score_keep: float = 0.01,
     max_dets_per_image: int = 50,
     target_label_id: int = 0,
+    output_dir: Path | str | None = None,
+    model_config: Any = None,
 ) -> Any:
     """Construct a DDP-safe PyTorch Lightning callback for per-epoch official RSNA metrics.
 
+    When ``output_dir`` is provided, saves ``checkpoint_best_rsna.pth`` whenever
+    ``val/rsna_mAP_official`` reaches a new high (using the active validation/EMA weights).
     Lazily imports PyTorch Lightning so pure-Python unit tests run without torch installed.
     """
     import pytorch_lightning as pl
@@ -473,11 +477,56 @@ def build_rsna_eval_callback(
             self.min_score_keep = float(min_score_keep)
             self.max_dets_per_image = int(max_dets_per_image)
             self.target_label_id = int(target_label_id)
+            self.output_dir = Path(output_dir) if output_dir is not None else None
+            self.model_config = model_config
 
             self._image_ids: list[int] = []
             self._gt_by_image: dict[int, list[list[float]]] = {}
             self._local_preds: dict[int, list[list[float]]] = {}
             self._best_rsna_official: float = -1.0
+            self._best_rsna_epoch: int = -1
+
+        def _save_best_rsna_checkpoint(
+            self,
+            trainer: pl.Trainer,
+            pl_module: pl.LightningModule,
+            best_off: dict[str, Any],
+        ) -> None:
+            if self.output_dir is None:
+                return
+            model_obj = getattr(pl_module, "model", None)
+            if model_obj is None:
+                return
+            raw_model = getattr(model_obj, "_orig_mod", model_obj)
+            mc = self.model_config or getattr(pl_module, "model_config", None)
+            mc_dump = mc.model_dump() if hasattr(mc, "model_dump") else {}
+            tc = getattr(pl_module, "train_config", None)
+            tc_dump = tc.model_dump() if hasattr(tc, "model_dump") else {}
+            args_dict = dict(mc_dump)
+            args_dict.update({k: v for k, v in tc_dump.items() if k not in args_dict})
+            args_dict["num_classes"] = int(getattr(mc, "num_classes", 1) if mc is not None else 1)
+            args_dict["class_names"] = ["Lung Opacity"]
+
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            dest = self.output_dir / "checkpoint_best_rsna.pth"
+            payload = {
+                "model": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
+                "model_config": mc_dump,
+                "model_name": str(getattr(mc, "model_name", "RFDETRSmall") or "RFDETRSmall"),
+                "args": args_dict,
+                "epoch": int(trainer.current_epoch),
+                "rsna_mAP_official": float(best_off["rsna_score_official"]),
+                "rsna_best_conf": float(best_off["conf_threshold"]),
+            }
+            tmp_path = dest.with_suffix(".pth.tmp")
+            torch.save(payload, str(tmp_path))
+            tmp_path.replace(dest)
+            print(
+                f"[RSNAEval] Saved new best RSNA checkpoint -> {dest.name} "
+                f"(epoch {int(trainer.current_epoch)}, RSNA={best_off['rsna_score_official']:.4f}, "
+                f"conf={best_off['conf_threshold']:.2f})",
+                flush=True,
+            )
 
         def _should_eval_epoch(self, trainer: pl.Trainer) -> bool:
             if trainer.sanity_checking:
@@ -615,8 +664,11 @@ def build_rsna_eval_callback(
 
             best_off = payload["best_official"]
             best_pos = payload["best_pos"]
-            if best_off["rsna_score_official"] > self._best_rsna_official:
+            improved = best_off["rsna_score_official"] > self._best_rsna_official
+            if improved:
                 self._best_rsna_official = float(best_off["rsna_score_official"])
+                self._best_rsna_epoch = int(trainer.current_epoch)
+                self._save_best_rsna_checkpoint(trainer, pl_module, best_off)
             print_rsna_epoch_table(
                 epoch_display=int(trainer.current_epoch) + 1,
                 max_epochs=trainer.max_epochs if isinstance(trainer.max_epochs, int) else None,

@@ -44,7 +44,8 @@ from new_train.rsna_metrics import (
 )
 
 
-PREFERRED_CHECKPOINTS = (
+PREFERRED_CHECKPOINTS_RSNA = (
+    "checkpoint_best_rsna.pth",
     "checkpoint_best_total.pth",
     "checkpoint_best_ema.pth",
     "checkpoint_best_regular.pth",
@@ -53,15 +54,26 @@ PREFERRED_CHECKPOINTS = (
     "last.ckpt",
 )
 
+PREFERRED_CHECKPOINTS_COCO = (
+    "checkpoint_best_total.pth",
+    "checkpoint_best_ema.pth",
+    "checkpoint_best_rsna.pth",
+    "checkpoint_best_regular.pth",
+    "checkpoint_final.pth",
+    "checkpoint.pth",
+    "last.ckpt",
+)
 
-def find_checkpoint(model_dir_or_file: Path) -> Path:
+
+def find_checkpoint(model_dir_or_file: Path, preference: str = "rsna") -> Path:
     """Locate the best inference checkpoint in a run directory or return an explicit file."""
     if model_dir_or_file.is_file():
         return model_dir_or_file
     if not model_dir_or_file.is_dir():
         raise FileNotFoundError(f"Model directory or checkpoint not found: {model_dir_or_file}")
 
-    for name in PREFERRED_CHECKPOINTS:
+    preferred = PREFERRED_CHECKPOINTS_COCO if preference == "coco" else PREFERRED_CHECKPOINTS_RSNA
+    for name in preferred:
         candidate = model_dir_or_file / name
         if candidate.is_file():
             return candidate
@@ -304,6 +316,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--from-valid-json", type=Path, default=None, help="Load frozen best confidence threshold from valid evaluation JSON")
     parser.add_argument("--box-resize-factor", type=float, default=1.0, help="Optional box resize factor (default 1.0)")
     parser.add_argument("--min-threshold", type=float, default=0.01, help="Low inference threshold for full COCO + sweep")
+    parser.add_argument(
+        "--checkpoint-preference",
+        type=str,
+        choices=("rsna", "coco"),
+        default="rsna",
+        help="Preferred best checkpoint when given a directory: 'rsna' (checkpoint_best_rsna.pth) or 'coco' (checkpoint_best_total.pth)",
+    )
     parser.add_argument("--max-images", type=int, default=None, help="Optional cap for quick debugging")
     parser.add_argument("--output", type=Path, required=True, help="Output JSON report path")
     parser.add_argument("--save-predictions", action="store_true", help="Also save top predictions per image for fast visualization")
@@ -330,7 +349,7 @@ def _infer_mode_label(model_dir: Path, explicit: str | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    ckpt_path = find_checkpoint(args.model_dir)
+    ckpt_path = find_checkpoint(args.model_dir, preference=args.checkpoint_preference)
     mode_label = _infer_mode_label(args.model_dir, args.mode)
 
     all_image_ids, gt_by_image, coco = load_coco_ground_truth(args.dataset_dir, args.split)

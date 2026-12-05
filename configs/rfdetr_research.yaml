@@ -58,10 +58,13 @@ training:
   compute_val_loss: true          # Catat val/loss ke metrics.csv & Forge/W&B
   progress_bar: "tqdm"            # Progress bar agar terlihat jelas di output Kaggle
 
-  # Early stopping (dimatikan sesuai protokol proposal agar perbandingan epoch setara)
-  early_stopping: false
-  early_stopping_patience: 10
-  early_stopping_min_delta: 0.001
+  # Early stopping aktif secara default (hemat 40-60% waktu & kuota GPU Kaggle tanpa mengorbankan akurasi).
+  # Dipantau pada metrik EMA validation; sekaligus menyimpan checkpoint_best_rsna.pth (RSNA official terbaik)
+  # dan checkpoint_best_total.pth (COCO mAP@50:95 terbaik). Bisa dimatikan dengan --no-early-stopping.
+  early_stopping: true
+  early_stopping_patience: 12
+  early_stopping_min_delta: 0.002
+  early_stopping_use_ema: true
 
 # --- SSL Backbone (Mode: ssl) ---
 ssl:

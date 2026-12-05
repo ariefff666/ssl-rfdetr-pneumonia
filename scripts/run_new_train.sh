@@ -45,6 +45,8 @@
 #       Override hyperparameter dari configs/rfdetr_research.yaml.
 #   --resolution N / --eval-interval N / --lr-scheduler <cosine|step> / --seed N
 #       Override resolusi (default 512), interval validasi, scheduler LR, dan seed (default 42).
+#   --early-stopping / --no-early-stopping / --patience N
+#       Aktifkan (default YAML: ON, patience=12) atau matikan early stopping untuk menghemat kuota GPU.
 #   --run-name NAME       : Override nama folder checkpoint & nama run Forge/W&B (mode tunggal).
 #   --config PATH         : Path file YAML config alternatif.
 #   --manifest PATH       : Path file rsna_split_manifest.csv kustom.
@@ -136,6 +138,8 @@ OVERRIDE_RESOLUTION=""
 OVERRIDE_EVAL_INTERVAL=""
 OVERRIDE_LR_SCHEDULER=""
 OVERRIDE_RUN_NAME=""
+EARLY_STOPPING_FLAG="auto" # auto (follows YAML=true) | on | off
+OVERRIDE_PATIENCE=""
 SSL_BACKBONE_PATH=""
 SUPERVISED_BACKBONE_PATH=""
 SUPERVISED_MODEL_ID=""
@@ -243,6 +247,16 @@ while [[ $# -gt 0 ]]; do
             shift
             OVERRIDE_LR_SCHEDULER="$1"
             ;;
+        --early-stopping)
+            EARLY_STOPPING_FLAG="on"
+            ;;
+        --no-early-stopping)
+            EARLY_STOPPING_FLAG="off"
+            ;;
+        --patience)
+            shift
+            OVERRIDE_PATIENCE="$1"
+            ;;
         --seed)
             shift
             RUN_SEED="$1"
@@ -331,7 +345,7 @@ while [[ $# -gt 0 ]]; do
             FORCE_PREPARE=1
             ;;
         -h|--help)
-            sed -n '2,112p' "${BASH_SOURCE[0]}"
+            sed -n '2,114p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -573,6 +587,9 @@ if [[ "${EVAL_ONLY}" -eq 0 && "${VIZ_ONLY}" -eq 0 && "${#MODES_TO_RUN[@]}" -gt 0
         if [[ -n "${OVERRIDE_RESOLUTION}" ]]; then TRAIN_ARGS+=(--resolution "${OVERRIDE_RESOLUTION}"); fi
         if [[ -n "${OVERRIDE_EVAL_INTERVAL}" ]]; then TRAIN_ARGS+=(--eval-interval "${OVERRIDE_EVAL_INTERVAL}"); fi
         if [[ -n "${OVERRIDE_LR_SCHEDULER}" ]]; then TRAIN_ARGS+=(--lr-scheduler "${OVERRIDE_LR_SCHEDULER}"); fi
+        if [[ "${EARLY_STOPPING_FLAG}" == "on" ]]; then TRAIN_ARGS+=(--early-stopping); fi
+        if [[ "${EARLY_STOPPING_FLAG}" == "off" ]]; then TRAIN_ARGS+=(--no-early-stopping); fi
+        if [[ -n "${OVERRIDE_PATIENCE}" ]]; then TRAIN_ARGS+=(--patience "${OVERRIDE_PATIENCE}"); fi
         if [[ -n "${SSL_BACKBONE_PATH}" && "${cur_mode}" == "ssl" ]]; then TRAIN_ARGS+=(--ssl-backbone "${SSL_BACKBONE_PATH}"); fi
         if [[ -n "${SUPERVISED_BACKBONE_PATH}" && "${cur_mode}" == "supervised" ]]; then TRAIN_ARGS+=(--supervised-backbone "${SUPERVISED_BACKBONE_PATH}"); fi
         if [[ -n "${SUPERVISED_MODEL_ID}" && "${cur_mode}" == "supervised" ]]; then TRAIN_ARGS+=(--supervised-model-id "${SUPERVISED_MODEL_ID}"); fi

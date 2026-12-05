@@ -139,6 +139,34 @@ class TrainConfigTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 resolve_resume_checkpoint(str(out_dir / "missing.ckpt"), out_dir)
 
+    def test_early_stopping_defaults_and_overrides(self) -> None:
+        from new_train.evaluate import find_checkpoint
+        import tempfile
+
+        cfg = self._sample_cfg()
+        cfg["training"]["early_stopping"] = True
+        cfg["training"]["early_stopping_patience"] = 12
+        cfg["training"]["early_stopping_min_delta"] = 0.002
+
+        args_default = parse_args([])
+        wandb_cfg = resolve_wandb_settings(cfg["logging"], args_default, "es-test", env={})
+        kw, _ = build_train_kwargs(cfg, args_default, Path("/tmp/ds"), Path("/tmp/out"), 2, wandb_cfg)
+        self.assertTrue(kw["early_stopping"])
+        self.assertEqual(kw["early_stopping_patience"], 12)
+        self.assertAlmostEqual(kw["early_stopping_min_delta"], 0.002)
+
+        args_off = parse_args(["--no-early-stopping", "--patience", "7"])
+        kw_off, _ = build_train_kwargs(cfg, args_off, Path("/tmp/ds"), Path("/tmp/out"), 2, wandb_cfg)
+        self.assertFalse(kw_off["early_stopping"])
+        self.assertEqual(kw_off["early_stopping_patience"], 7)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "checkpoint_best_total.pth").write_bytes(b"coco")
+            (d / "checkpoint_best_rsna.pth").write_bytes(b"rsna")
+            self.assertEqual(find_checkpoint(d, preference="rsna").name, "checkpoint_best_rsna.pth")
+            self.assertEqual(find_checkpoint(d, preference="coco").name, "checkpoint_best_total.pth")
+
 
 if __name__ == "__main__":
     unittest.main()

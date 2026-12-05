@@ -301,6 +301,22 @@ def build_train_kwargs(
         else train_cfg.get("checkpoint_interval", 50)
     )
 
+    early_stopping = (
+        bool(args.early_stopping)
+        if getattr(args, "early_stopping", None) is not None
+        else bool(train_cfg.get("early_stopping", True))
+    )
+    early_stopping_patience = int(
+        args.patience
+        if getattr(args, "patience", None) is not None
+        else train_cfg.get("early_stopping_patience", 12)
+    )
+    early_stopping_min_delta = float(
+        args.early_stopping_min_delta
+        if getattr(args, "early_stopping_min_delta", None) is not None
+        else train_cfg.get("early_stopping_min_delta", 0.002)
+    )
+
     distributed = world_size > 1
     raw_kwargs: dict[str, Any] = {
         "dataset_dir": str(dataset_dir),
@@ -318,9 +334,10 @@ def build_train_kwargs(
         "use_ema": bool(train_cfg.get("use_ema", True)),
         "eval_interval": eval_interval,
         "checkpoint_interval": checkpoint_interval,
-        "early_stopping": bool(train_cfg.get("early_stopping", False)),
-        "early_stopping_patience": int(train_cfg.get("early_stopping_patience", 10)),
-        "early_stopping_min_delta": float(train_cfg.get("early_stopping_min_delta", 0.001)),
+        "early_stopping": early_stopping,
+        "early_stopping_patience": early_stopping_patience,
+        "early_stopping_min_delta": early_stopping_min_delta,
+        "early_stopping_use_ema": bool(train_cfg.get("early_stopping_use_ema", True)),
         "progress_bar": train_cfg.get("progress_bar", "tqdm"),
         "tensorboard": bool(cfg.get("logging", {}).get("use_tensorboard", False)),
         "wandb": bool(wandb_settings["enabled"]),
@@ -435,6 +452,7 @@ def build_session_guard_callback(
                 "stop_reason": self.stop_reason,
                 "last_ckpt": str((self.output_dir / "last.ckpt").resolve()) if (self.output_dir / "last.ckpt").is_file() else None,
                 "best_ckpt": str((self.output_dir / "checkpoint_best_total.pth").resolve()) if (self.output_dir / "checkpoint_best_total.pth").is_file() else None,
+                "best_rsna_ckpt": str((self.output_dir / "checkpoint_best_rsna.pth").resolve()) if (self.output_dir / "checkpoint_best_rsna.pth").is_file() else None,
                 "wandb_run_id": self.wandb_run_id,
             }
             status_path = self.output_dir / "run_status.json"
@@ -565,6 +583,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-interval", type=int, default=None, help="Run validation every N epochs")
     parser.add_argument("--checkpoint-interval", type=int, default=None, help="Save periodic checkpoint every N epochs")
     parser.add_argument("--seed", type=int, default=None, help="Override random seed")
+
+    # Early stopping toggles
+    es_group = parser.add_mutually_exclusive_group()
+    es_group.add_argument("--early-stopping", dest="early_stopping", action="store_true", help="Enable early stopping on EMA val metric")
+    es_group.add_argument("--no-early-stopping", dest="early_stopping", action="store_false", help="Disable early stopping (run full epochs)")
+    parser.set_defaults(early_stopping=None)
+    parser.add_argument("--patience", type=int, default=None, help="Early stopping patience in epochs (default from YAML: 12)")
+    parser.add_argument("--early-stopping-min-delta", type=float, default=None, help="Minimum val improvement to reset patience")
 
     # Per-epoch official RSNA evaluation toggle
     rsna_group = parser.add_mutually_exclusive_group()
@@ -793,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
                 eval_interval=rsna_eval_interval,
                 conf_thresholds=conf_grid,
                 box_resize_factor=box_resize_factor,
+                output_dir=output_dir,
+                model_config=model_config,
             )
         )
 
@@ -877,6 +905,10 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         print(f"  Target Epochs/Seed : {train_config.epochs} / {seed} (scheduler={train_config.lr_scheduler})", flush=True)
+        print(
+            f"  Early Stopping     : {'ON (patience=' + str(train_config.early_stopping_patience) + ', min_delta=' + str(train_config.early_stopping_min_delta) + ')' if train_config.early_stopping else 'OFF'}",
+            flush=True,
+        )
         print(
             f"  Session Limits     : max_min={max_session_minutes or 'none'}, max_epochs={max_session_epochs or 'none'}",
             flush=True,
