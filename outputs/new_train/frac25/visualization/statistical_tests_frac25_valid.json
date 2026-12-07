@@ -1,0 +1,120 @@
+{
+  "fraction": 25,
+  "split": "valid",
+  "comparisons": {
+    "ssl_vs_baseline": {
+      "n_common_images": 2668,
+      "n_positive_images": 601,
+      "positive_wilcoxon": {
+        "test": "Wilcoxon Signed-Rank",
+        "statistic": 21987.5,
+        "p_value": 8.29261122748856e-05,
+        "significant_005": true,
+        "significant_001": true,
+        "n_pairs": 601,
+        "n_nonzero_diffs": 341,
+        "mean_diff": -0.042209412883289756
+      },
+      "positive_bootstrap_ci": {
+        "test": "Bootstrap CI",
+        "observed_diff": -0.042209412883289756,
+        "ci_lower": -0.0644600269392283,
+        "ci_upper": -0.020847199112590132,
+        "ci_level": 0.95,
+        "significant": true,
+        "n_bootstrap": 1000,
+        "mean_a": 0.21593673243007683,
+        "mean_b": 0.2581461453133666
+      },
+      "all_images_mcnemar": {
+        "test": "McNemar",
+        "statistic": 3.612781954887218,
+        "p_value": 0.0573371310954864,
+        "significant_005": false,
+        "contingency": {
+          "both_right": 2057,
+          "both_wrong": 345,
+          "a_right_b_wrong": 117,
+          "a_wrong_b_right": 149
+        },
+        "n_images": 2668
+      }
+    },
+    "supervised_vs_baseline": {
+      "n_common_images": 2668,
+      "n_positive_images": 601,
+      "positive_wilcoxon": {
+        "test": "Wilcoxon Signed-Rank",
+        "statistic": 28616.0,
+        "p_value": 0.8387211787917,
+        "significant_005": false,
+        "significant_001": false,
+        "n_pairs": 601,
+        "n_nonzero_diffs": 340,
+        "mean_diff": 0.0026136993899057125
+      },
+      "positive_bootstrap_ci": {
+        "test": "Bootstrap CI",
+        "observed_diff": 0.0026136993899057125,
+        "ci_lower": -0.018961453133666123,
+        "ci_upper": 0.02379367720465891,
+        "ci_level": 0.95,
+        "significant": false,
+        "n_bootstrap": 1000,
+        "mean_a": 0.26075984470327235,
+        "mean_b": 0.2581461453133666
+      },
+      "all_images_mcnemar": {
+        "test": "McNemar",
+        "statistic": 24.416129032258066,
+        "p_value": 7.761615074695897e-07,
+        "significant_005": true,
+        "contingency": {
+          "both_right": 2007,
+          "both_wrong": 351,
+          "a_right_b_wrong": 111,
+          "a_wrong_b_right": 199
+        },
+        "n_images": 2668
+      }
+    },
+    "ssl_vs_supervised": {
+      "n_common_images": 2668,
+      "n_positive_images": 601,
+      "positive_wilcoxon": {
+        "test": "Wilcoxon Signed-Rank",
+        "statistic": 23221.5,
+        "p_value": 4.017182880051471e-05,
+        "significant_005": true,
+        "significant_001": true,
+        "n_pairs": 601,
+        "n_nonzero_diffs": 352,
+        "mean_diff": -0.04482311227319547
+      },
+      "positive_bootstrap_ci": {
+        "test": "Bootstrap CI",
+        "observed_diff": -0.04482311227319547,
+        "ci_lower": -0.06564059900166391,
+        "ci_upper": -0.02247098090484114,
+        "ci_level": 0.95,
+        "significant": true,
+        "n_bootstrap": 1000,
+        "mean_a": 0.21593673243007683,
+        "mean_b": 0.26075984470327235
+      },
+      "all_images_mcnemar": {
+        "test": "McNemar",
+        "statistic": 9.950657894736842,
+        "p_value": 0.0016079192492919247,
+        "significant_005": true,
+        "contingency": {
+          "both_right": 1994,
+          "both_wrong": 370,
+          "a_right_b_wrong": 180,
+          "a_wrong_b_right": 124
+        },
+        "n_images": 2668
+      }
+    }
+  }
+}

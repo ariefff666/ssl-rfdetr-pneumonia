@@ -9,6 +9,7 @@ Pipeline training, evaluasi resmi RSNA, uji statistik, dan visualisasi untuk det
 - `new_train/train.py` — Trainer multi-GPU DDP + proteksi sesi 12 jam Kaggle (`SessionGuardCallback`) + auto-cleanup disk + resume mulus (CSV & Forge/W&B run ID tetap menyambung).
 - `new_train/evaluate.py` — Evaluasi standalone RSNA resmi + COCO (`mAP@50:95`, `mAP@50`, `mAP@75`, `mAR@100`, `mAR@500`) + per-image predictions. Threshold dikalibrasi **hanya di `valid`**, lalu dibekukan untuk `test`.
 - `new_train/visualize.py` — Kurva training, bar chart perbandingan + delta vs baseline, kurva RSNA per-IoU (`0.40 -> 0.75`), error profile, deteksi TP/FP/FN + side-by-side, uji statistik (Wilcoxon, McNemar, Bootstrap 95% CI), tabel `.csv`/`.md`, dan kurva cross-fraction (`25% -> 100%`).
+- `new_train/cross_fraction_analysis.py` — Agregasi mandiri lintas fraksi (`25% -> 100%`) di CPU lokal: *ratio-estimator paired bootstrap* (`B=10,000`) langsung pada `RSNA Official`, uji penskalaan intra-mode, grafik publikasi 300 DPI, dan tabel CSV/Markdown/JSON.
 - `configs/rfdetr_research.yaml` — Konfigurasi utama penelitian.
 - `scripts/run_new_train.sh` — Launcher fleksibel untuk Kaggle Notebook.
 

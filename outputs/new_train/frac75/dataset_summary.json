@@ -1,0 +1,38 @@
+{
+  "balanced": false,
+  "caps": {
+    "test": null,
+    "train": null,
+    "valid": null
+  },
+  "images_dir": "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_images_png",
+  "labels_csv": "/kaggle/input/datasets/stevezeyuzhang/rsna-pneumonia-detection-challenge/rsna-pneumonia-detection-challenge/stage_2_train_labels.csv",
+  "labels_csv_sha256": "bb40b7e956e9922a6b275ed4a158197568cf9ab618017d53db6159b1b624bb65",
+  "manifest_created_this_run": true,
+  "manifest_path": "/kaggle/working/rsna_split_manifest.csv",
+  "manifest_sha256": "46a78f128e39d99aab65e4647af7d5125c275d68c39915beaa52f03f8cf87f25",
+  "output_dir": "/kaggle/working/dataset_coco_new_frac75",
+  "split_seed": 42,
+  "split_strategy": "stratified_natural_80_10_10",
+  "splits": {
+    "test": {
+      "boxes": 959,
+      "images": 2668,
+      "negative_images": 2067,
+      "positive_images": 601
+    },
+    "train": {
+      "boxes": 5716,
+      "images": 16010,
+      "negative_images": 12403,
+      "positive_images": 3607
+    },
+    "valid": {
+      "boxes": 955,
+      "images": 2668,
+      "negative_images": 2067,
+      "positive_images": 601
+    }
+  },
+  "train_fraction": 0.75
+}

@@ -1,0 +1,41 @@
+patientId,filename,Target,class,num_boxes,boxes_xywh
+149d826e-7078-4b2c-888a-d8811c72caf8,149d826e-7078-4b2c-888a-d8811c72caf8.png,1,Lung Opacity,2,"[661.0, 430.0, 160.0, 197.0]; [221.0, 428.0, 179.0, 202.0]"
+21b97415-1275-4483-9705-af9174fc2b4f,21b97415-1275-4483-9705-af9174fc2b4f.png,1,Lung Opacity,1,"[180.0, 469.0, 243.0, 277.0]"
+285e0dd4-4f19-47ab-9ce0-6b02c1396f29,285e0dd4-4f19-47ab-9ce0-6b02c1396f29.png,1,Lung Opacity,1,"[593.0, 438.0, 175.0, 264.0]"
+32c41ed0-6704-465c-94d3-3073b9b4415e,32c41ed0-6704-465c-94d3-3073b9b4415e.png,1,Lung Opacity,2,"[726.0, 595.0, 201.0, 208.0]; [197.0, 519.0, 231.0, 265.0]"
+3dc73486-dbf7-4b9d-9e26-fb24848b16a2,3dc73486-dbf7-4b9d-9e26-fb24848b16a2.png,1,Lung Opacity,1,"[724.0, 622.0, 125.0, 116.0]"
+5f04038d-8c7a-455a-a2ac-8582102d7227,5f04038d-8c7a-455a-a2ac-8582102d7227.png,1,Lung Opacity,1,"[337.0, 614.0, 165.0, 162.0]"
+7a5c7e58-8094-4ce4-94fa-e5e3e2fce6ab,7a5c7e58-8094-4ce4-94fa-e5e3e2fce6ab.png,1,Lung Opacity,1,"[233.0, 405.0, 153.0, 199.0]"
+94a7ba94-9251-42c8-84b6-c3cac85a78ec,94a7ba94-9251-42c8-84b6-c3cac85a78ec.png,1,Lung Opacity,2,"[65.0, 467.0, 336.0, 482.0]; [590.0, 104.0, 280.0, 614.0]"
+97e3d9f2-fa1a-46cc-932c-b96879e199f6,97e3d9f2-fa1a-46cc-932c-b96879e199f6.png,1,Lung Opacity,2,"[403.0, 127.0, 240.0, 618.0]; [742.0, 134.0, 209.0, 687.0]"
+ac710523-7dfb-4d63-821c-34b2d6ef03d7,ac710523-7dfb-4d63-821c-34b2d6ef03d7.png,1,Lung Opacity,1,"[687.0, 607.0, 178.0, 134.0]"
+b95d289f-8019-4491-8f90-39a55d321c37,b95d289f-8019-4491-8f90-39a55d321c37.png,1,Lung Opacity,2,"[318.0, 366.0, 171.0, 209.0]; [650.0, 509.0, 94.0, 178.0]"
+b9b7f127-2285-4ab3-b2c5-e5c943527494,b9b7f127-2285-4ab3-b2c5-e5c943527494.png,1,Lung Opacity,1,"[246.0, 360.0, 204.0, 211.0]"
+bc054c4c-280f-4e1d-9b93-9563cd368aae,bc054c4c-280f-4e1d-9b93-9563cd368aae.png,1,Lung Opacity,2,"[544.0, 115.0, 253.0, 537.0]; [187.0, 92.0, 219.0, 449.0]"
+bc92c935-81cf-4e5b-8edc-381c0327072b,bc92c935-81cf-4e5b-8edc-381c0327072b.png,1,Lung Opacity,1,"[144.0, 130.0, 262.0, 370.0]"
+bd88f2af-7d9f-44a8-8004-ea76250dc9b2,bd88f2af-7d9f-44a8-8004-ea76250dc9b2.png,1,Lung Opacity,2,"[624.0, 126.0, 252.0, 515.0]; [301.0, 84.0, 252.0, 614.0]"
+bfb7c989-f1c7-4b55-8b05-598338363b1f,bfb7c989-f1c7-4b55-8b05-598338363b1f.png,1,Lung Opacity,2,"[212.0, 490.0, 232.0, 230.0]; [638.0, 479.0, 244.0, 232.0]"
+f57af871-f713-436b-85b3-58e686c685f2,f57af871-f713-436b-85b3-58e686c685f2.png,1,Lung Opacity,1,"[85.0, 573.0, 182.0, 199.0]"
+f9471bff-686b-4d20-932b-bb0c76c8b77f,f9471bff-686b-4d20-932b-bb0c76c8b77f.png,1,Lung Opacity,1,"[550.0, 373.0, 233.0, 380.0]"
+f9bf7579-e589-4953-bd68-d92f44f0aa95,f9bf7579-e589-4953-bd68-d92f44f0aa95.png,1,Lung Opacity,1,"[189.0, 409.0, 217.0, 238.0]"
+fa8ea2ce-097a-4e42-8f9b-c3d0603484f1,fa8ea2ce-097a-4e42-8f9b-c3d0603484f1.png,1,Lung Opacity,2,"[615.0, 423.0, 190.0, 338.0]; [119.0, 546.0, 236.0, 196.0]"
+063a4fc6-ef5d-4370-8b0b-c2752a4c905c,063a4fc6-ef5d-4370-8b0b-c2752a4c905c.png,0,No Lung Opacity / Not Normal,0,
+2f876297-aa92-457a-bc28-efa539885b93,2f876297-aa92-457a-bc28-efa539885b93.png,0,Normal,0,
+3c6ccc55-8e35-4218-8c9e-8e7a55783262,3c6ccc55-8e35-4218-8c9e-8e7a55783262.png,0,Normal,0,
+41fbdf7c-575c-43b0-977d-3024dd08779e,41fbdf7c-575c-43b0-977d-3024dd08779e.png,0,No Lung Opacity / Not Normal,0,
+42405caa-8e52-40c2-a6f8-abb41c5520c9,42405caa-8e52-40c2-a6f8-abb41c5520c9.png,0,Normal,0,
+5837424b-9013-4056-b04c-ee216af8df3a,5837424b-9013-4056-b04c-ee216af8df3a.png,0,No Lung Opacity / Not Normal,0,
+58f625bb-b656-4b17-b1d5-dd42de880c1f,58f625bb-b656-4b17-b1d5-dd42de880c1f.png,0,No Lung Opacity / Not Normal,0,
+5ee97dfc-c471-4583-8cd6-34864cbd61d5,5ee97dfc-c471-4583-8cd6-34864cbd61d5.png,0,No Lung Opacity / Not Normal,0,
+63675767-7b62-48ef-b365-9411684cc5ae,63675767-7b62-48ef-b365-9411684cc5ae.png,0,Normal,0,
+6d64791f-5f8d-4ac5-bea7-fba565c26b3c,6d64791f-5f8d-4ac5-bea7-fba565c26b3c.png,0,No Lung Opacity / Not Normal,0,
+6dbdb308-a3d0-49f2-a01c-85cf4cae3ef3,6dbdb308-a3d0-49f2-a01c-85cf4cae3ef3.png,0,Normal,0,
+6f7ad9a6-aeb8-49ec-ac6c-0bdbcf28fbd6,6f7ad9a6-aeb8-49ec-ac6c-0bdbcf28fbd6.png,0,No Lung Opacity / Not Normal,0,
+8fa0207f-cc3c-43fb-9a1c-a0475f77e680,8fa0207f-cc3c-43fb-9a1c-a0475f77e680.png,0,Normal,0,
+a43a938a-d2a0-4e16-97f8-ca24c364766e,a43a938a-d2a0-4e16-97f8-ca24c364766e.png,0,Normal,0,
+ad7ff8d9-6c8c-4569-894e-99b0210d042b,ad7ff8d9-6c8c-4569-894e-99b0210d042b.png,0,No Lung Opacity / Not Normal,0,
+bf9abd09-e9d0-4783-b665-cd670afe91d5,bf9abd09-e9d0-4783-b665-cd670afe91d5.png,0,Normal,0,
+c458811a-0a07-4e09-ad2d-4fa714ae6d7d,c458811a-0a07-4e09-ad2d-4fa714ae6d7d.png,0,No Lung Opacity / Not Normal,0,
+d7c45e0a-4ca6-4b22-a45b-42d2f786c313,d7c45e0a-4ca6-4b22-a45b-42d2f786c313.png,0,Normal,0,
+e49f9187-ae4b-4ac6-9e75-90f56e347aa4,e49f9187-ae4b-4ac6-9e75-90f56e347aa4.png,0,Normal,0,
+fa4c19ae-e145-40e1-9ed1-0e5383808bad,fa4c19ae-e145-40e1-9ed1-0e5383808bad.png,0,No Lung Opacity / Not Normal,0,

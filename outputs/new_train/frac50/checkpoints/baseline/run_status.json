@@ -1,0 +1,12 @@
+{
+  "best_ckpt": null,
+  "best_rsna_ckpt": "/kaggle/working/checkpoints/new_train/rfdetr-new-frac50-baseline-s42/checkpoint_best_rsna.pth",
+  "completed_epochs": 22,
+  "elapsed_minutes": 190.98,
+  "last_ckpt": "/kaggle/working/checkpoints/new_train/rfdetr-new-frac50-baseline-s42/last.ckpt",
+  "session_epochs_done": 21,
+  "status": "completed",
+  "stop_reason": null,
+  "target_epochs": 50,
+  "wandb_run_id": "rsna-cd33d8cc30"
+}

@@ -14,40 +14,63 @@ build/
 venv/
 env/
 
-# IDE
+# IDE & temporary tools
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# Jupyter Notebook checkpoints
-.ipynb_checkpoints/
+.tmp/
+.playwright-mcp
 
 # OS files
 .DS_Store
 Thumbs.db
 
-# Project-specific: data, logs, outputs (large files)
-/data/
-logs/
-outputs/
+# Large raw datasets & model weights (sample_data/ is intentionally kept small for the repo)
+dataset_coco*/
 checkpoints/
+logs/
 wandb/
-docs/*
 *.pth
 *.pt
 *.onnx
 *.dcm
-
-# Kaggle
 *.zip
 
-# Extracted images from PDF (cleanup)
+# Output whitelist: exclude bulky per-image eval JSONs (~95 MB), raw training logs (~35 MB),
+# per-fraction PNG grids (~53 MB), and legacy archives; keep cross-fraction results & metadata/tables.
+outputs/*
+!outputs/new_train/
+outputs/new_train/*
+!outputs/new_train/cross_fraction/
+!outputs/new_train/frac25/
+!outputs/new_train/frac50/
+!outputs/new_train/frac75/
+!outputs/new_train/frac100/
+outputs/new_train/frac*/*
+!outputs/new_train/frac*/dataset_summary.json
+!outputs/new_train/frac*/summary_frac50_reeval.txt
+!outputs/new_train/frac100/rsna_split_manifest.csv
+!outputs/new_train/frac*/checkpoints/
+outputs/new_train/frac*/checkpoints/*
+!outputs/new_train/frac*/checkpoints/*/
+outputs/new_train/frac*/checkpoints/*/*
+!outputs/new_train/frac*/checkpoints/*/metrics.csv
+!outputs/new_train/frac*/checkpoints/*/run_config.json
+!outputs/new_train/frac*/checkpoints/*/run_status.json
+!outputs/new_train/frac*/visualization/
+outputs/new_train/frac*/visualization/*
+!outputs/new_train/frac*/visualization/*.csv
+!outputs/new_train/frac*/visualization/*.md
+!outputs/new_train/frac*/visualization/*.json
+
+# Local documents & thesis drafts (never track)
+docs/
+*.docx
+panduan_skripsi.md
+
+# Extracted images / one-off cleanup
 extracted_*.png
 extract.py
 analyze_csv.py
 screencapture-*.pdf
-panduan_skripsi.md
-
-# Others
-.playwright-mcp
