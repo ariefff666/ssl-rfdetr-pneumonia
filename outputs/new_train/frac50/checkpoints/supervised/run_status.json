@@ -1,12 +1,12 @@
 {
   "best_ckpt": null,
   "best_rsna_ckpt": "/kaggle/working/checkpoints/new_train/rfdetr-new-frac50-supervised-s42/checkpoint_best_rsna.pth",
-  "completed_epochs": 24,
-  "elapsed_minutes": 211.07,
+  "completed_epochs": 27,
+  "elapsed_minutes": 246.61,
   "last_ckpt": "/kaggle/working/checkpoints/new_train/rfdetr-new-frac50-supervised-s42/last.ckpt",
-  "session_epochs_done": 23,
+  "session_epochs_done": 26,
   "status": "completed",
   "stop_reason": null,
   "target_epochs": 50,
-  "wandb_run_id": "rsna-8c7c645d66"
+  "wandb_run_id": "rsna-895383cafb"
 }

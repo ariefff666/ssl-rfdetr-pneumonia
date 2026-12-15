@@ -18,9 +18,9 @@
   "dataset_dir": "/kaggle/working/dataset_coco_new_frac50",
   "dropped_train_kwargs": [],
   "effective_batch_size": 16,
-  "git_commit": "95c68ddb0a7593e4a881f5a7ff39e9ef544358a0",
+  "git_commit": "dcb5c531134958b9afc5d39411c79e686e9cfd14",
   "max_session_epochs": null,
-  "max_session_minutes": 600,
+  "max_session_minutes": null,
   "mode": "ssl",
   "model_variant": "RFDETRSmall",
   "output_dir": "/kaggle/working/checkpoints/new_train/rfdetr-new-frac50-ssl-s42",
@@ -42,8 +42,8 @@
     "dataset_dir": "/kaggle/working/dataset_coco_new_frac50",
     "devices": "auto",
     "early_stopping": true,
-    "early_stopping_min_delta": 0.002,
-    "early_stopping_patience": 12,
+    "early_stopping_min_delta": 0.001,
+    "early_stopping_patience": 15,
     "early_stopping_use_ema": true,
     "epochs": 50,
     "eval_interval": 1,
@@ -90,7 +90,7 @@
     "project": "ssl-rfdetr-pneumonia",
     "reason": "enabled (Forge / Weights & Biases)",
     "run": "rfdetr-new-frac50-ssl-s42",
-    "run_id": "rsna-3d83c1a3e9"
+    "run_id": "rsna-675c40d1ea"
   },
   "wandb_pkg": "0.28.1",
   "world_size": 2
