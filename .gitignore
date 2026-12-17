@@ -29,6 +29,7 @@ Thumbs.db
 # Large raw datasets & model weights (sample_data/ is intentionally kept small for the repo)
 dataset_coco*/
 checkpoints/
+models/
 logs/
 wandb/
 *.pth

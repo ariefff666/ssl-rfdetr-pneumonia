@@ -1,0 +1,13 @@
+# Core Web Demo (runs immediately for UI + DICOM + RSNA recorded comparison + GT evaluation)
+flask>=3.0.0
+pillow>=10.0.0
+numpy>=1.26.0
+
+# Hospital Compressed DICOM support (recommended for real hospital .dcm files)
+pydicom>=2.4.0
+
+# Optional: Install below for LIVE local GPU/CPU inference on arbitrary unseen hospital CXRs
+# (For NVIDIA RTX 3050 CUDA, install PyTorch CUDA wheel first from pytorch.org)
+# torch>=2.3.0
+# torchvision>=0.18.0
+# rfdetr>=1.13.0

@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RF-DETR Lung Opacity — Deteksi & Komparasi Radiografi Dada</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+            <rect x="2.5" y="2.5" width="23" height="23" rx="6" stroke="currentColor" stroke-width="2"/>
+            <path d="M9 19V11.5C9 9.5 10.6 8 12.6 8H13V19H9Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M19 19V11.5C19 9.5 17.4 8 15.4 8H15V19H19Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <circle cx="17" cy="14" r="1.6" fill="#10B981"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">RF-DETR Lung Opacity</h1>
+          <p class="brand-sub">Komparasi Continual SSL, Baseline COCO, &amp; Supervised pada Radiografi Dada</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Menu Utama">
+        <button class="nav-tab active" data-tab="detect" role="tab" aria-selected="true">Deteksi &amp; Komparasi</button>
+        <button class="nav-tab" data-tab="evaluate" role="tab" aria-selected="false">Evaluasi Ground Truth</button>
+        <button class="nav-tab" data-tab="dashboard" role="tab" aria-selected="false">Dasbor 12 Eksperimen</button>
+      </nav>
+
+      <div class="status-cluster">
+        <span id="runtime-pill" class="status-pill loading">Memeriksa runtime...</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-wrap">
+    <!-- ================================================================
+         TAB 1: DETEKSI & KOMPARASI 3 MODEL
+    ================================================================= -->
+    <section id="tab-detect" class="tab-panel active">
+      <div class="workspace-grid">
+        <!-- Left Control Rail -->
+        <aside class="control-rail">
+          <div class="card">
+            <div class="card-head">
+              <h2>1. Masukan Citra CXR</h2>
+              <span class="badge-soft">PNG · JPG · DICOM</span>
+            </div>
+
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Unggah citra radiografi dada atau berkas DICOM">
+              <input id="file-input" type="file" accept=".png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff,.dcm,.dicom,.ima" hidden />
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M12 16V4m0 0-4 4m4-4 4 4" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 16.5v1.75A1.75 1.75 0 0 0 5.75 20h12.5A1.75 1.75 0 0 0 20 18.25V16.5" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <p class="dropzone-title">Tarik &amp; lepaskan berkas ke sini</p>
+              <p class="dropzone-hint">atau <span class="link-accent">pilih berkas</span> (PNG, JPG, JPEG, WEBP, TIFF, atau <strong>.dcm</strong> rumah sakit)</p>
+            </div>
+
+            <div id="active-file-bar" class="active-file hidden">
+              <div class="active-file-info">
+                <span id="active-file-badge" class="fmt-tag">PNG</span>
+                <span id="active-file-name" class="active-file-name">-</span>
+              </div>
+              <button id="btn-clear-file" type="button" class="btn-ghost-xs">Hapus</button>
+            </div>
+
+            <div class="divider-label"><span>atau pilih kasus unseen RSNA bawaan</span></div>
+            <div id="sample-list" class="sample-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>2. Pengaturan Inferensi</h2>
+              <span class="badge-soft">512 × 512</span>
+            </div>
+
+            <div class="form-group">
+              <label class="field-label">Fraksi Data Latih</label>
+              <div class="seg-group" id="fraction-group">
+                <button type="button" class="seg-btn" data-frac="25">25%</button>
+                <button type="button" class="seg-btn" data-frac="50">50%</button>
+                <button type="button" class="seg-btn" data-frac="75">75%</button>
+                <button type="button" class="seg-btn active" data-frac="100">100%</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label class="field-label" for="mode-select">Tampilan Model</label>
+              <select id="mode-select" class="input-select">
+                <option value="baseline,ssl,supervised" selected>Komparasi 3 Model Sekaligus</option>
+                <option value="baseline">Hanya Baseline (DINOv2 COCO)</option>
+                <option value="ssl">Hanya Continual SSL (DINOv2-CXR)</option>
+                <option value="supervised">Hanya Supervised (ImageNet ViT-S/16)</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <div class="slider-row">
+                <label class="field-label" for="conf-slider">Ambang <em>Confidence</em></label>
+                <span id="conf-value" class="mono-pill">0.30</span>
+              </div>
+              <input id="conf-slider" class="range-input" type="range" min="0.05" max="0.80" step="0.01" value="0.30" />
+              <div class="range-ticks"><span>0.05</span><span>0.30</span><span>0.55</span><span>0.80</span></div>
+            </div>
+
+            <div class="toggle-stack">
+              <label class="toggle-item">
+                <input type="checkbox" id="chk-optimal-thr" />
+                <span>Pakai ambang optimal validasi per model (0,30–0,35)</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="chk-enhance" />
+                <span>Tingkatkan kontras radiologi (<em>windowing</em>)</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="chk-show-gt" checked />
+                <span>Tampilkan <em>Ground Truth</em> jika tersedia</span>
+              </label>
+            </div>
+
+            <div class="action-row">
+              <button id="btn-run-detect" type="button" class="btn-primary">Jalankan Deteksi</button>
+              <button id="btn-export-png" type="button" class="btn-secondary" disabled>PNG</button>
+              <button id="btn-export-json" type="button" class="btn-secondary" disabled>JSON</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Main Viewer Stage -->
+        <div class="stage-col">
+          <div id="alert-box" class="alert-banner hidden" role="status"></div>
+
+          <!-- Metadata strip -->
+          <div id="meta-strip" class="meta-strip card">
+            <div class="meta-item"><span class="meta-k">Berkas</span><strong id="m-file">Belum ada citra</strong></div>
+            <div class="meta-item"><span class="meta-k">Format / Parser</span><strong id="m-fmt">-</strong></div>
+            <div class="meta-item"><span class="meta-k">Dimensi</span><strong id="m-dim">-</strong></div>
+            <div class="meta-item"><span class="meta-k">Modalitas / Proyeksi</span><strong id="m-mod">-</strong></div>
+            <div class="meta-item"><span class="meta-k">Pasien / Photometric</span><strong id="m-pat">-</strong></div>
+            <div class="meta-item"><span class="meta-k">Sumber Prediksi</span><strong id="m-src">-</strong></div>
+          </div>
+
+          <!-- Legend bar -->
+          <div class="legend-bar">
+            <span class="legend-chip"><i class="dot" style="background:#0284C7"></i>Baseline (COCO)</span>
+            <span class="legend-chip"><i class="dot" style="background:#059669"></i>Continual SSL (CXR)</span>
+            <span class="legend-chip"><i class="dot" style="background:#D97706"></i>Supervised (ImageNet)</span>
+            <span class="legend-chip"><i class="dot dashed" style="border-color:#F43F5E"></i>Ground Truth (GT)</span>
+            <span class="legend-hint">Klik panel citra untuk memperbesar</span>
+          </div>
+
+          <!-- 3-Model Comparison Cards -->
+          <div id="viewer-grid" class="viewer-grid cols-3">
+            <div class="empty-stage card">
+              <p class="empty-title">Siap Menganalisis Radiografi Dada</p>
+              <p class="empty-desc">Unggah berkas <strong>PNG / JPG / DICOM (.dcm)</strong> atau pilih salah satu kasus RSNA di sebelah kiri untuk membandingkan tiga inisialisasi RF-DETR Small secara langsung.</p>
+            </div>
+          </div>
+
+          <!-- Detection Coordinates Detail Table -->
+          <div id="det-table-card" class="card hidden">
+            <div class="card-head">
+              <h2>Rincian Koordinat Deteksi (<em>Bounding Box</em>)</h2>
+              <span id="det-summary-pill" class="badge-soft">0 deteksi</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Status Sumber</th>
+                    <th>Ambang</th>
+                    <th>Kelas</th>
+                    <th>Confidence</th>
+                    <th>Koordinat (x1, y1, x2, y2)</th>
+                    <th>Ukuran (W × H)</th>
+                  </tr>
+                </thead>
+                <tbody id="det-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 2: EVALUASI KUANTITATIF GROUND TRUTH (RSNA OFFICIAL)
+    ================================================================= -->
+    <section id="tab-evaluate" class="tab-panel">
+      <div class="eval-grid">
+        <div class="card eval-left">
+          <div class="card-head">
+            <h2>Kanvas Anotasi <em>Ground Truth</em></h2>
+            <span class="badge-soft">Tarik kotak langsung di citra</span>
+          </div>
+          <p class="small-muted">
+            Gunakan citra aktif dari Tab 1, lalu tambahkan kotak <em>ground truth</em> dengan menyeret kursor pada citra di bawah atau mengisi koordinat RSNA (<code>x, y, w, h</code>). Biarkan kosong untuk mengevaluasi citra <strong>negatif / sehat</strong>.
+          </p>
+
+          <div class="draw-canvas-wrap">
+            <canvas id="gt-draw-canvas" width="512" height="512"></canvas>
+          </div>
+          <div class="draw-toolbar">
+            <button id="btn-gt-sample" type="button" class="btn-secondary-sm">Muat GT Sampel RSNA</button>
+            <button id="btn-gt-undo" type="button" class="btn-secondary-sm">Hapus Kotak Terakhir</button>
+            <button id="btn-gt-clear" type="button" class="btn-ghost-xs">Kosongkan (Citra Negatif)</button>
+          </div>
+
+          <div class="form-group" style="margin-top: 12px;">
+            <div class="slider-row">
+              <label class="field-label" for="gt-textarea">Koordinat GT (satu kotak per baris)</label>
+              <select id="gt-format" class="mini-select">
+                <option value="xywh" selected>x, y, width, height (RSNA/COCO)</option>
+                <option value="xyxy">x1, y1, x2, y2</option>
+              </select>
+            </div>
+            <textarea id="gt-textarea" class="code-textarea" rows="4" placeholder="Contoh (x, y, w, h):&#10;233, 405, 153, 199"></textarea>
+          </div>
+
+          <button id="btn-run-eval" type="button" class="btn-primary" style="width: 100%;">Hitung Metrik RSNA Official &amp; IoU</button>
+        </div>
+
+        <div class="eval-right">
+          <div class="card">
+            <div class="card-head">
+              <h2>Hasil Evaluasi Kuantitatif (RSNA Official <code>mAP@[0.40:0.75]</code>)</h2>
+              <span id="eval-case-pill" class="badge-soft">Belum dievaluasi</span>
+            </div>
+            <div id="eval-cards" class="eval-kpi-grid">
+              <div class="eval-placeholder">Tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk membandingkan prediksi ketiga model terhadap anotasi <em>ground truth</em>.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Rincian Per Ambang IoU (0,40 – 0,75) dan Matriks Deteksi @IoU 0,50</h2>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>RSNA Off</th>
+                    <th>0.40</th>
+                    <th>0.50</th>
+                    <th>0.60</th>
+                    <th>0.70</th>
+                    <th>0.75</th>
+                    <th>TP/FP/FN</th>
+                    <th>Prec / Rec / F1</th>
+                    <th>Status Klinis</th>
+                  </tr>
+                </thead>
+                <tbody id="eval-tbody">
+                  <tr><td colspan="10" class="muted-center">Belum ada hasil evaluasi.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 3: DASBOR 12 EKSPERIMEN (CROSS-FRACTION REPORT)
+    ================================================================= -->
+    <section id="tab-dashboard" class="tab-panel">
+      <div class="kpi-strip" id="dash-kpis"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Kurva Penskalaan Data Lintas Fraksi (25% → 100%, Split Uji Lokal N = 2.668)</h2>
+          <div class="seg-group compact" id="dash-metric-group">
+            <button type="button" class="seg-btn active" data-metric="rsna_official_test">RSNA Official</button>
+            <button type="button" class="seg-btn" data-metric="coco_map_50_95">COCO mAP50:95</button>
+            <button type="button" class="seg-btn" data-metric="neg_fp_rate">Neg FP Rate (%)</button>
+            <button type="button" class="seg-btn" data-metric="f1_50">F1@50</button>
+          </div>
+        </div>
+        <div id="dash-chart" class="dash-chart"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Rekapitulasi Lengkap 12 Skenario Seragam (RSNA Official + COCO + Klinis)</h2>
+          <span id="dash-sha" class="mono-pill">SHA-256: -</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Fraksi</th>
+                <th>Mode</th>
+                <th>Conf</th>
+                <th>RSNA Off (Test)</th>
+                <th>RSNA Off (Valid)</th>
+                <th>Pos-Only</th>
+                <th>COCO mAP50:95</th>
+                <th>mAR@500</th>
+                <th>F1@50</th>
+                <th>Neg FP%</th>
+                <th>Spesifisitas</th>
+                <th>Peak COCO → RSNA (Lag)</th>
+              </tr>
+            </thead>
+            <tbody id="dash-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Zoom Modal -->
+  <div id="zoom-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="zoom-title">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3 id="zoom-title">Pratinjau Deteksi</h3>
+        <button id="btn-close-zoom" type="button" class="btn-ghost-xs">Tutup (Esc)</button>
+      </div>
+      <div class="modal-body">
+        <canvas id="zoom-canvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <span>RF-DETR Small (512×512) · RSNA Pneumonia Detection Stage 2 · Departemen Teknik Informatika, Universitas Sriwijaya</span>
+    <span class="footer-warn">Catatan: Prototipe pendukung penelitian akademik (bukan perangkat diagnosis klinis mandiri).</span>
+  </footer>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
