@@ -99,7 +99,17 @@
       renderSamples();
       // Auto-load Case 1 so the workstation displays live data immediately on open
       if (state.samples.length > 0) {
-        selectSample(state.samples[0].id, false);
+        await selectSample(state.samples[0].id, false);
+      }
+
+      // Optional URL query deep-link (?tab=evaluate&autorun=1 or ?tab=dashboard)
+      const params = new URLSearchParams(window.location.search);
+      const qTab = params.get("tab");
+      if (qTab && ["detect", "evaluate", "dashboard"].includes(qTab)) {
+        switchTab(qTab);
+        if (qTab === "evaluate" && params.get("autorun") === "1") {
+          await runEvaluation();
+        }
       }
     } catch (err) {
       showAlert(`Gagal terhubung ke server lokal: ${err.message}`, "error");
@@ -137,11 +147,18 @@
     });
   }
 
-  function selectSample(sampleId, asDicom = false) {
+  function resetEvaluationPanel(note = "Tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk mengevaluasi citra aktif terhadap anotasi <em>ground truth</em>.") {
+    $("#eval-case-pill").textContent = "Belum dievaluasi";
+    $("#eval-cards").innerHTML = `<div class="eval-placeholder">${note}</div>`;
+    $("#eval-tbody").innerHTML = `<tr><td colspan="11" class="muted-center">Belum ada hasil evaluasi untuk citra/pengaturan saat ini.</td></tr>`;
+  }
+
+  async function selectSample(sampleId, asDicom = false) {
     state.selectedFile = null;
     state.selectedSampleId = sampleId;
     state.useDicomSample = asDicom;
     $("#file-input").value = "";
+    resetEvaluationPanel("Citra kasus berubah — tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk menghitung skor terbaru.");
 
     const smp = state.samples.find((x) => x.id === sampleId);
     if (smp) {
@@ -153,7 +170,7 @@
       syncTextareaFromDrawnBoxes();
     }
     $$(".sample-card").forEach((c) => c.classList.toggle("selected", c.dataset.sid === sampleId));
-    runDetection();
+    await runDetection();
   }
 
   function selectUploadedFile(file) {
@@ -162,6 +179,7 @@
     state.selectedSampleId = null;
     state.useDicomSample = false;
     $$(".sample-card").forEach((c) => c.classList.remove("selected"));
+    resetEvaluationPanel("Citra baru diunggah — gambar/isi kotak GT lalu tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong>.");
 
     const ext = (file.name.split(".").pop() || "IMG").toUpperCase();
     $("#active-file-bar").classList.remove("hidden");
@@ -217,6 +235,7 @@
     $("#det-table-card").classList.add("hidden");
     $("#btn-export-png").disabled = true;
     $("#btn-export-json").disabled = true;
+    resetEvaluationPanel();
     showAlert("");
   });
 
@@ -225,6 +244,7 @@
       $$("#fraction-group .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.fraction = parseInt(btn.dataset.frac, 10);
+      resetEvaluationPanel("Fraksi diubah — tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk menghitung ulang.");
       if (state.selectedFile || state.selectedSampleId) runDetection();
     });
   });
@@ -239,6 +259,7 @@
     $("#conf-value").textContent = state.confThreshold.toFixed(2);
     state.useOptimalThr = false;
     $("#chk-optimal-thr").checked = false;
+    resetEvaluationPanel("Ambang confidence berubah — tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk menghitung ulang.");
     // Live client-side refiltering when response is already loaded!
     if (state.lastResponse) {
       applyLocalThresholdAndRedraw();
@@ -247,6 +268,7 @@
 
   $("#chk-optimal-thr").addEventListener("change", (e) => {
     state.useOptimalThr = e.target.checked;
+    resetEvaluationPanel("Pengaturan ambang berubah — tekan <strong>Hitung Metrik RSNA Official &amp; IoU</strong> untuk menghitung ulang.");
     if (state.lastResponse) {
       applyLocalThresholdAndRedraw();
     }
@@ -323,9 +345,14 @@
       $("#btn-export-json").disabled = false;
 
       if (data.checkpoint_required) {
+        const missingPkg = state.status && (!state.status.torch_available || !state.status.rfdetr_available);
+        const reasonDetail = missingPkg
+          ? "Pustaka inferensi <code>torch</code> / <code>rfdetr</code> belum terpasang pada lingkungan Python yang menjalankan server ini, dan/atau bobot <code>checkpoint_best_rsna.pth</code> belum diletakkan di <code>models/frac" + state.fraction + "/{baseline,ssl,supervised}/</code>."
+          : "Bobot terlatih <code>checkpoint_best_rsna.pth</code> untuk fraksi " + state.fraction + "% belum ditemukan pada folder <code>models/frac" + state.fraction + "/{baseline,ssl,supervised}/</code>.";
         showAlert(
-          "<strong>Citra &amp; metadata berhasil dibaca.</strong> Berkas ini merupakan citra eksternal baru, sedangkan bobot terlatih <code>checkpoint_best_rsna.pth</code> belum diletakkan pada folder <code>models/frac" +
-          state.fraction + "/{baseline,ssl,supervised}/</code>. Untuk inferensi langsung pada citra baru, unduh bobot dari Kaggle sesuai panduan di <code>app/README.md</code>.",
+          "<strong>Citra &amp; metadata berhasil dibaca, tetapi inferensi langsung belum aktif.</strong> " +
+          reasonDetail +
+          " Lihat panduan pemasangan di <code>app/README.md</code> agar model terlatih berjalan langsung pada GPU RTX 3050.",
           "warn"
         );
       } else if (data.metadata?.format === "DICOM") {
@@ -615,7 +642,7 @@
       ctx.fillRect(x, Math.max(0, y - 18), 44, 18);
       ctx.fillStyle = "#FFFFFF";
       ctx.font = "bold 11px Segoe UI, sans-serif";
-      ctx.fillText(`GT #${i + 1}`, x + 5, Math.max(13, y - 5));
+      ctx.fillText(`GT ${i + 1}`, x + 7, Math.max(13, y - 5));
     });
 
     if (drawing && dragStart && dragCurrent) {
@@ -694,7 +721,7 @@
   });
   $("#gt-format").addEventListener("change", syncTextareaFromDrawnBoxes);
 
-  $("#btn-run-eval").addEventListener("click", async () => {
+  async function runEvaluation() {
     if (!state.selectedFile && !state.selectedSampleId) return;
     const fd = buildImageFormData();
     fd.set("modes", "baseline,ssl,supervised");
@@ -719,7 +746,9 @@
       btn.disabled = false;
       btn.textContent = "Hitung Metrik RSNA Official & IoU";
     }
-  });
+  }
+
+  $("#btn-run-eval").addEventListener("click", runEvaluation);
 
   function renderEvaluationResults(data) {
     const ev = data.evaluation || {};
@@ -736,13 +765,14 @@
       const scoreDisp = item.official_score === null ? "TN (Dikecualikan)" : item.official_score.toFixed(4);
       const color = MODE_COLORS[mode];
 
+      const maxIouDisp = gtCount > 0 ? item.max_iou.toFixed(2) : "—";
       const box = document.createElement("div");
       box.className = "eval-model-box";
       box.style.borderTop = `3px solid ${color}`;
       box.innerHTML = `
         <div style="font-size:12px;font-weight:700">${MODE_TITLES[mode]}</div>
         <div class="eval-score-big" style="color:#0F172A">${scoreDisp}</div>
-        <div class="eval-sub-line">F1@50: <strong>${item.f1_50.toFixed(4)}</strong> · Prediksi: ${item.num_predictions} kotak · Conf ≥ ${item.conf_threshold.toFixed(2)}</div>
+        <div class="eval-sub-line">F1@50: <strong>${item.f1_50.toFixed(4)}</strong> · Maks IoU: <strong>${maxIouDisp}</strong> · Prediksi: ${item.num_predictions} kotak · Conf ≥ ${item.conf_threshold.toFixed(2)}</div>
         <span class="eval-status-tag">${item.status_label}</span>
       `;
       cards.appendChild(box);
@@ -753,6 +783,7 @@
       tr.innerHTML = `
         <td><strong>${MODE_TITLES[mode]}</strong></td>
         <td class="mono"><strong>${item.official_score === null ? "TN" : item.official_score.toFixed(4)}</strong></td>
+        <td class="mono">${maxIouDisp}</td>
         <td class="mono">${fmtIou("0.40")}</td>
         <td class="mono">${fmtIou("0.50")}</td>
         <td class="mono">${fmtIou("0.60")}</td>

@@ -14,10 +14,12 @@ Operating modes (100% transparent, zero fabricated boxes):
 from __future__ import annotations
 
 import csv
+import gc
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -153,6 +155,7 @@ class InferenceEngine:
         self.dicom_sample_dir = self.repo_root / "app" / "static" / "samples"
 
         self._loaded_models: dict[tuple[int, str], Any] = {}
+        self._model_lock = threading.Lock()
         self._eval_json_cache: dict[tuple[int, str, str], dict[str, Any]] = {}
         self._report_cache: dict[str, Any] | None = None
         self._sample_index: dict[str, dict[str, Any]] = {}
@@ -244,6 +247,9 @@ class InferenceEngine:
                 found: Path | None = None
                 candidates_dirs = [
                     self.models_dir / f"frac{f}" / m,
+                    self.models_dir / f"frac{f}" / f"rfdetr-new-frac{f}-{m}-s42",
+                    self.models_dir / f"frac{f}" / "checkpoints" / "new_train" / f"rfdetr-new-frac{f}-{m}-s42",
+                    self.models_dir / "checkpoints" / "new_train" / f"rfdetr-new-frac{f}-{m}-s42",
                     self.models_dir / f"rfdetr-new-frac{f}-{m}-s42",
                     self.repo_root / "outputs" / "new_train" / (f"frac{f}_new" if f == 50 else f"frac{f}") / "checkpoints" / m,
                 ]
@@ -326,40 +332,63 @@ class InferenceEngine:
         except Exception:
             return 0.30
 
+    def _evict_other_fractions(self, keep_fraction: int) -> None:
+        """Free VRAM from models belonging to other fractions (critical on 4 GB RTX 3050)."""
+        stale_keys = [k for k in self._loaded_models if k[0] != keep_fraction]
+        if not stale_keys:
+            return
+        for k in stale_keys:
+            del self._loaded_models[k]
+        gc.collect()
+        if self.cuda_available:
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
     def _load_live_model(self, fraction: int, mode: str) -> Any | None:
         if not (self.torch_available and self.rfdetr_available):
             return None
         key = (fraction, mode)
-        if key in self._loaded_models:
-            return self._loaded_models[key]
-        ckpts = self.discover_checkpoints()
-        ckpt_str = ckpts.get(str(fraction), {}).get(mode)
-        if not ckpt_str:
-            return None
+        with self._model_lock:
+            if key in self._loaded_models:
+                return self._loaded_models[key]
+            ckpts = self.discover_checkpoints()
+            ckpt_str = ckpts.get(str(fraction), {}).get(mode)
+            if not ckpt_str:
+                return None
 
-        from new_train.evaluate import load_rfdetr_for_inference
+            self._evict_other_fractions(fraction)
 
-        model, _ = load_rfdetr_for_inference(Path(ckpt_str), resolution=512)
-        self._loaded_models[key] = model
-        return model
+            from new_train.evaluate import load_rfdetr_for_inference
+
+            # Match new_train/evaluate.py exact loading path (prefer RFDETR.from_checkpoint)
+            try:
+                model, _ = load_rfdetr_for_inference(Path(ckpt_str), resolution=None)
+            except Exception:
+                model, _ = load_rfdetr_for_inference(Path(ckpt_str), resolution=512)
+            self._loaded_models[key] = model
+            return model
 
     def _run_live_model_on_image(self, model: Any, pil_img: Image.Image) -> tuple[list[list[float]], float]:
-        t0 = time.perf_counter()
-        det = model.predict(pil_img, threshold=0.05)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        boxes: list[list[float]] = []
-        if det is not None and len(det) > 0:
-            xyxy = det.xyxy
-            confs = det.confidence
-            cids = getattr(det, "class_id", None)
-            for i in range(len(xyxy)):
-                if cids is not None and int(cids[i]) != 0:
-                    continue
-                x1, y1, x2, y2 = [float(v) for v in xyxy[i]]
-                sc = float(confs[i])
-                if x2 > x1 and y2 > y1:
-                    boxes.append([x1, y1, x2, y2, sc])
-        boxes.sort(key=lambda b: b[4], reverse=True)
+        import torch
+        from new_train.evaluate import extract_foreground_predictions
+
+        rgb_img = pil_img.convert("RGB")
+        with self._model_lock:
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                det = model.predict(rgb_img, threshold=0.05)
+            if self.cuda_available:
+                try:
+                    torch.cuda.synchronize()
+                except Exception:
+                    pass
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        boxes = extract_foreground_predictions(det, target_class_id=0, max_dets_per_image=300)
+        boxes = [b for b in boxes if b[2] > b[0] and b[3] > b[1]]
         return boxes, elapsed_ms
 
     def predict(
@@ -489,17 +518,22 @@ class InferenceEngine:
             for pb in pboxes:
                 best = max((compute_iou(pb[:4], gb) for gb in gt_boxes_xyxy), default=0.0)
                 box_ious.append(round(best, 4))
+            max_iou = round(max(box_ious, default=0.0), 4)
 
             if len(gt_boxes_xyxy) == 0 and len(pboxes) == 0:
                 status_label = "True Negative (Bersih)"
             elif len(gt_boxes_xyxy) == 0 and len(pboxes) > 0:
                 status_label = f"False Positive ({len(pboxes)} alarm palsu)"
             elif tp > 0 and fn == 0 and fp == 0:
-                status_label = "Deteksi Tepat (Exact Match @IoU 0.50)"
+                status_label = f"Deteksi Tepat (Maks IoU {max_iou:.2f})"
             elif tp > 0:
                 status_label = f"Terdeteksi Parsial (TP={tp}, FP={fp}, FN={fn})"
+            elif len(pboxes) == 0:
+                status_label = "Tidak Terdeteksi (0 kotak di atas ambang)"
+            elif max_iou < 0.40:
+                status_label = f"Kotak kurang presisi (Maks IoU {max_iou:.2f} < 0,40)"
             else:
-                status_label = "Gagal Mendeteksi / IoU < 0.50"
+                status_label = f"Cocok di IoU 0,40–0,45 (Maks IoU {max_iou:.2f} < 0,50)"
 
             eval_out[mode] = {
                 "mode": mode,
@@ -518,6 +552,7 @@ class InferenceEngine:
                 "precision_50": round(prec, 4),
                 "recall_50": round(rec, 4),
                 "f1_50": round(f1, 4),
+                "max_iou": max_iou,
                 "box_ious": box_ious,
                 "status_label": status_label,
                 "num_gt": len(gt_boxes_xyxy),

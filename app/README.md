@@ -15,21 +15,35 @@ C:\Python313\python.exe -m app.server
 Lalu buka browser ke `http://127.0.0.1:5000`.
 
 ## Mengaktifkan Inferensi Langsung (Live GPU RTX 3050) untuk Citra Rontgen Rumah Sakit / Eksternal
-Agar aplikasi dapat menjalankan inferensi *real-time* pada citra rontgen baru (misalnya rontgen keluarga `.dcm`/`.jpg` atau dataset eksternal):
+Agar aplikasi dapat menjalankan inferensi *real-time* memakai bobot terlatih asli pada citra rontgen baru (misalnya `sample_data` mana pun, dataset eksternal, atau rontgen keluarga `.dcm`/`.jpg`):
 
-1. **Pasang pustaka inferensi & DICOM terkompresi** (disarankan di virtual environment lokal):
+1. **Buat *virtual environment* Python 3.11 khusus inferensi GPU** (stabil untuk `torch` CUDA + `rfdetr`):
    ```powershell
-   pip install pydicom pylibjpeg pylibjpeg-libjpeg
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-   pip install rfdetr
+   C:\Users\User\AppData\Local\Python\pythoncore-3.11-64\python.exe -m venv .venv_app
+   .\.venv_app\Scripts\python.exe -m pip install -U pip
+   .\.venv_app\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+   .\.venv_app\Scripts\python.exe -m pip install flask pillow numpy pydicom pylibjpeg pylibjpeg-libjpeg rfdetr
    ```
-2. **Letakkan bobot terlatih `checkpoint_best_rsna.pth`** (masing-masing ~122 MB, diunduh dari output Kaggle) ke struktur folder berikut:
+2. **Unduh bobot terlatih `checkpoint_best_rsna.pth`** (~122 MB per model) langsung ke folder `models/` menggunakan skrip pengunduh selektif (`models/` sudah di-gitignore):
+   ```powershell
+   # Unduh semua 12 bobot lintas 4 fraksi (~1,46 GB) — atau pakai --fractions 100 untuk 3 bobot saja (~366 MB)
+   python -m app.download_checkpoints --fractions 25,50,75,100
+   ```
+   Struktur hasil unduhan otomatis:
    ```text
    models/
-   └── frac100/
+   └── frac{25,50,75,100}/
        ├── baseline/checkpoint_best_rsna.pth
        ├── ssl/checkpoint_best_rsna.pth
        └── supervised/checkpoint_best_rsna.pth
    ```
-   (Opsional: tambahkan juga `frac25/`, `frac50/`, `frac75/` jika ingin mendemonstrasikan inferensi langsung lintas fraksi.)
-3. **Jalankan server** (`python -m app.server`). Lencana status di kanan atas akan otomatis berubah menjadi **Live GPU Ready (RTX 3050)**.
+   (Aplikasi juga otomatis membersihkan VRAM GPU 4 GB RTX 3050 saat berpindah fraksi.)
+3. **Verifikasi kesamaan (*parity*) bobot lokal terhadap hasil Kaggle:**
+   ```powershell
+   .\.venv_app\Scripts\python.exe -m app.verify_live_models --fraction 100
+   ```
+4. **Jalankan server dengan `.venv_app`:**
+   ```powershell
+   .\.venv_app\Scripts\python.exe -m app.server
+   ```
+   Lencana status di kanan atas akan otomatis berubah menjadi hijau **Live GPU · NVIDIA GeForce RTX 3050 Laptop GPU**.

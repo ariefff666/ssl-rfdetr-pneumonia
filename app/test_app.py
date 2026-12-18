@@ -69,7 +69,7 @@ def run_all_tests() -> None:
     assert d2["results"]["baseline"]["num_detections"] == 1
     assert d2["results"]["supervised"]["num_detections"] == 1
 
-    # 4. Quantitative Ground-Truth Evaluation on Case 1
+    # 4. Quantitative Ground-Truth Evaluation on Case 1 & Case 3 (including max_iou explanation)
     r_ev = client.post("/api/evaluate", data={
         "sample_id": "rsna_valid_1137",
         "fraction": "100",
@@ -82,6 +82,23 @@ def run_all_tests() -> None:
     ev = r_ev.get_json()["evaluation"]
     assert abs(ev["supervised"]["official_score"] - 0.3125) < 1e-4
     assert ev["supervised"]["tp_50"] == 1
+    assert abs(ev["baseline"]["max_iou"] - 0.3892) < 1e-3
+    assert ev["baseline"]["official_score"] == 0.0
+    assert "0,40" in ev["baseline"]["status_label"]
+
+    r_ev3 = client.post("/api/evaluate", data={
+        "sample_id": "rsna_valid_2535",
+        "fraction": "100",
+        "modes": "baseline,ssl,supervised",
+        "conf_threshold": "0.30",
+        "gt_boxes": "85, 573, 182, 199",
+        "gt_format": "xywh",
+    })
+    assert r_ev3.status_code == 200, r_ev3.get_json()
+    ev3 = r_ev3.get_json()["evaluation"]
+    assert ev3["supervised"]["official_score"] == 0.0
+    assert abs(ev3["supervised"]["max_iou"] - 0.1784) < 1e-3
+    assert "Tidak Terdeteksi" in ev3["baseline"]["status_label"]
 
     # 5. Export PNG comparison image
     r_png = client.post("/api/export_png", data={
